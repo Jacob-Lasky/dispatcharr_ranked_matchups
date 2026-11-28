@@ -242,6 +242,17 @@ def scenario_a_card_whose_cooldown_read_fails_still_ends_the_live_verdict(env):
     assert redis.get(slate._live_key(a.pk)) is None, 'the card left the old live verdict in place'
 
 
+def scenario_a_changed_feed_set_or_outage_ends_the_live_verdict(env):
+    slate, (a, b, c), clock, redis, run = _walk(env)
+    run({a.pk: 'live', b.pk: 'live', c.pk: 'live'})
+    other = env.m.Stream.objects.create(name='New feed', m3u_account=a.streams.first().m3u_account)
+    env.m.ChannelStream.objects.create(channel=a, stream=other, order=5)
+    clock[0] += 70
+    assert sorted(run({b.pk: 'switch_pending'}, active={b.pk})) == sorted([a.pk, b.pk])
+    clock[0] += 70
+    assert sorted(run({})) == sorted([a.pk, b.pk]), 'an unverified feed set or a failed feed was skipped'
+
+
 def scenario_old_walk_entries_are_pruned(env):
     slate, (a,), clock, redis, run = _walk(env, n=1)
     for key in (slate.PROBED_AT, 'ranked_matchups:slate:checked_at'):
