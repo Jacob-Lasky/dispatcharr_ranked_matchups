@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.1.3
+
+- A matchup channel whose feed has died gets its outage card sooner on a busy
+  evening (JAKE-1312). A 4-connection IPTV line has room for about two
+  background probes a minute, and the feed check spent them re-confirming
+  channels already playing fine, so a dead feed waited its turn behind them.
+  An idle channel whose feed decoded is now left alone for 15 minutes instead
+  of one, while its provider streams stay the same, and then waits its turn
+  for a probe like any other channel. The check
+  serves the channel that has waited longest for a probe first, and a check
+  that found the line full no longer sends a channel to the back or makes it
+  wait a minute to try again.
+
 ## 2.1.2
 
 - The outage-card feed check asks the IPTV provider for its connection count

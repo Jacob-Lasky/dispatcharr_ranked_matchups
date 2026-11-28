@@ -119,6 +119,7 @@ def scenario_fair_scheduler_visits_later_channels(env):
     redis=Mock()
     redis.lock.return_value.acquire.return_value=True
     redis.exists.return_value=False
+    redis.mget.side_effect=lambda keys:[None]*len(keys)
     redis.zscore.side_effect=lambda key,pk:scores.get(pk)
     redis.zadd.side_effect=lambda key,values:scores.update(values)
     def reconcile(plugin,ch,game,now,settings=None):
@@ -127,6 +128,141 @@ def scenario_fair_scheduler_visits_later_channels(env):
     with patch.dict(sys.modules,{'core.utils':utils}),patch.object(slate,'reconcile',side_effect=reconcile),patch.object(slate,'active_stream',side_effect=lambda ch: {'stream_id':'active'} if ch.pk == first_id else None),patch.object(slate.time,'monotonic',side_effect=lambda:clock[0]),patch.object(slate.time,'time',side_effect=lambda:clock[0]),patch.object(slate,'cache_dir',return_value=__import__('pathlib').Path('/does-not-exist-w323')):
         for _ in range(3):slate.check(env.plugin,{},scheduled=True);clock[0]+=10
     assert len(set(seen))==3, 'a slow first channel starved the remaining lineup'
+
+class _ClockRedis:
+    """Dict-backed Redis with expiry on an injected clock (JAKE-1312)."""
+    def __init__(self, clock):
+        self.clock, self.kv, self.z = clock, {}, {}
+    def lock(self, *a, **kw):
+        from types import SimpleNamespace
+        return SimpleNamespace(acquire=lambda: True, release=lambda: None)
+    def get(self, key):
+        value, until = self.kv.get(key, (None, None))
+        return value if until is None or until > self.clock[0] else None
+    def mget(self, keys):
+        return [self.get(k) for k in keys]
+    def exists(self, key):
+        return int(self.get(key) is not None)
+    def setex(self, key, seconds, value):
+        self.kv[key] = (str(value).encode(), self.clock[0] + seconds)
+    def delete(self, key):
+        self.kv.pop(key, None)
+    def zscore(self, key, member):
+        return self.z.get(key, {}).get(member)
+    def zadd(self, key, mapping):
+        self.z.setdefault(key, {}).update(mapping)
+    def zremrangebyscore(self, key, low, high):
+        self.z[key] = {m: v for m, v in self.z.get(key, {}).items() if v > high}
+    def expire(self, *a):
+        pass
+
+
+def _walk(env, n=3):
+    """`n` published matchup channels and a scheduler driven on a fake clock.
+    `run(verdicts, active=())` runs one scheduled check; reconcile answers from
+    `verdicts` (channel pk -> result) and records the visit order."""
+    from dispatcharr_ranked_matchups import slate
+    from types import SimpleNamespace, ModuleType
+    import sys
+    source, _ = kit._seed_source_channel(env)
+    games = [kit._row(401 + i, kit._now() + timedelta(minutes=20), source.pk) for i in range(n)]
+    chans = kit._publish(env, games, kit._settings())
+    chans = [chans[f'ranked_matchups:CFB:{401 + i}'] for i in range(n)]
+    clock = [1000.0]
+    redis = _ClockRedis(clock)
+    utils = ModuleType('core.utils'); utils.RedisClient = SimpleNamespace(get_client=lambda: redis)
+    def run(verdicts, active=(), seconds=1):
+        seen = []
+        def reconcile(plugin, ch, game, now, settings=None):
+            seen.append(ch.pk); clock[0] += seconds
+            return verdicts.get(ch.pk, 'unknown')
+        with patch.dict(sys.modules, {'core.utils': utils}), \
+             patch.object(slate, 'reconcile', side_effect=reconcile), \
+             patch.object(slate, 'active_stream', side_effect=lambda ch: {'stream_id': '1'} if ch.pk in active else None), \
+             patch.object(slate.time, 'monotonic', side_effect=lambda: clock[0]), \
+             patch.object(slate.time, 'time', side_effect=lambda: clock[0]), \
+             patch.object(slate, 'cache_dir', return_value=__import__('pathlib').Path('/does-not-exist-w323')):
+            slate.check(env.plugin, {}, scheduled=True)
+        return seen
+    return slate, chans, clock, redis, run
+
+
+def scenario_a_check_without_a_slot_keeps_the_longest_wait_first(env):
+    # JAKE-1312: on a full line every check comes back unknown. The channel
+    # that has waited longest for a probe must stay at the head of the walk
+    # and be retried on the next tick, not sent behind every healthy channel.
+    slate, (a, b, dead), clock, redis, run = _walk(env)
+    redis.zadd(slate.PROBED_AT, {str(a.pk): 900.0, str(b.pk): 950.0})
+    redis.zadd('ranked_matchups:slate:checked_at', {str(dead.pk): 999.0})
+    assert run({}, seconds=21)[0] == dead.pk, 'a never-probed channel waited behind probed ones'
+    clock[0] += 10
+    assert run({}, seconds=21) == [dead.pk], 'an unknown check pushed the waiting channel back'
+
+
+def scenario_a_channel_confirmed_live_is_not_reprobed_while_idle(env):
+    slate, (a, b, c), clock, redis, run = _walk(env)
+    assert sorted(run({a.pk: 'live', b.pk: 'live', c.pk: 'live'})) == sorted([a.pk, b.pk, c.pk])
+    clock[0] += 70  # past the 60 s idle cooldown
+    assert run({}, active={b.pk}) == [b.pk], 'a confirmed-live idle channel took a probe turn'
+    clock[0] = 1910
+    assert sorted(run({})) == sorted([a.pk, b.pk, c.pk]), 'a stale live verdict was never re-confirmed'
+
+
+def scenario_a_live_verdict_holds_for_exactly_900_seconds(env):
+    slate, (a,), clock, redis, run = _walk(env, n=1)
+    assert run({a.pk: 'live'}) == [a.pk]
+    written = clock[0]  # the mark is written after reconcile returns
+    clock[0] = written + 899
+    assert run({}) == [], 'a live verdict expired early'
+    clock[0] = written + 900
+    assert run({}) == [a.pk], 'a live verdict outlived 900 s'
+
+
+def scenario_a_card_whose_cooldown_read_fails_still_ends_the_live_verdict(env):
+    import sys
+    from types import SimpleNamespace, ModuleType
+    slate, (a,), clock, redis, run = _walk(env, n=1)
+    run({a.pk: 'live'})
+    clock[0] += 70
+    calls = []
+    def flaky(ch):  # present for the skip test, then the cooldown read fails
+        calls.append(ch.pk)
+        if len(calls) > 1:
+            raise TimeoutError('redis')
+        return {'stream_id': '1'}
+    utils = ModuleType('core.utils'); utils.RedisClient = SimpleNamespace(get_client=lambda: redis)
+    with patch.dict(sys.modules, {'core.utils': utils}), \
+         patch.object(slate, 'reconcile', return_value='switch_pending'), \
+         patch.object(slate, 'active_stream', side_effect=flaky), \
+         patch.object(slate.time, 'monotonic', side_effect=lambda: clock[0]), \
+         patch.object(slate.time, 'time', side_effect=lambda: clock[0]), \
+         patch.object(slate, 'cache_dir', return_value=__import__('pathlib').Path('/does-not-exist-w323')):
+        assert slate.check(env.plugin, {}, scheduled=True)['feeds'] == {'switch_pending': 1, 'error': 1}
+    assert len(calls) == 2, calls
+    assert redis.get(slate._live_key(a.pk)) is None, 'the card left the old live verdict in place'
+
+
+def scenario_a_changed_feed_set_or_outage_ends_the_live_verdict(env):
+    slate, (a, b, c), clock, redis, run = _walk(env)
+    run({a.pk: 'live', b.pk: 'live', c.pk: 'live'})
+    other = env.m.Stream.objects.create(name='New feed', m3u_account=a.streams.first().m3u_account)
+    env.m.ChannelStream.objects.create(channel=a, stream=other, order=5)
+    clock[0] += 70
+    assert sorted(run({b.pk: 'switch_pending'}, active={b.pk})) == sorted([a.pk, b.pk])
+    clock[0] += 70
+    assert sorted(run({})) == sorted([a.pk, b.pk]), 'an unverified feed set or a failed feed was skipped'
+
+
+def scenario_old_walk_entries_are_pruned(env):
+    slate, (a,), clock, redis, run = _walk(env, n=1)
+    for key in (slate.PROBED_AT, 'ranked_matchups:slate:checked_at'):
+        redis.zadd(key, {'gone-old': clock[0] - 2 * 86400 - 1, 'gone-recent': clock[0] - 60})
+    run({a.pk: 'live'})
+    assert set(redis.z['ranked_matchups:slate:checked_at']) == {'gone-recent', str(a.pk)}
+    with patch.object(slate.time, 'time', side_effect=lambda: clock[0]):
+        slate._note_probe_slot(redis, a)
+    assert set(redis.z[slate.PROBED_AT]) == {'gone-recent', str(a.pk)}
+
 
 SCENARIOS = kit.collect_scenarios(globals())
 @pytest.fixture(scope='module')
@@ -192,15 +328,15 @@ def test_probe_owns_pool_slot_without_creating_a_preview(monkeypatch):
     stream=SimpleNamespace(pk=3,m3u_account_id=4,m3u_account=SimpleNamespace(profiles=profiles))
     # No get_stream/release_stream methods: touching a preview is a hard failure.
     monkeypatch.setattr(slate,'_run',lambda *a,**k:(0,b'x'*256))
-    assert slate.probe(SimpleNamespace(uuid='test-channel'),stream) is True
+    assert slate.probe(SimpleNamespace(pk=7, uuid='test-channel'),stream) is True
     pool.release_profile_slot.assert_called_once_with(21,redis)
     pool.reserve_profile_slot.return_value=(False,1,'profile_full')
     pool.release_profile_slot.reset_mock()
-    assert slate.probe(SimpleNamespace(uuid='test-channel'),stream) is None
+    assert slate.probe(SimpleNamespace(pk=7, uuid='test-channel'),stream) is None
     pool.release_profile_slot.assert_not_called()
     pool.reserve_profile_slot.return_value=(True,1,None)
     monkeypatch.setattr(slate,'_run',lambda *a,**k:(_ for _ in ()).throw(TimeoutError()))
-    assert slate.probe(SimpleNamespace(uuid='test-channel'),stream) is False
+    assert slate.probe(SimpleNamespace(pk=7, uuid='test-channel'),stream) is False
     pool.release_profile_slot.assert_called_once_with(21,redis)
 
 
@@ -249,7 +385,7 @@ def test_probe_rechecks_rows_after_reserving_a_slot(monkeypatch, caplog, missing
     profiles.filter.return_value.order_by.return_value = [SimpleNamespace(pk=21, max_streams=4)]
     stream = SimpleNamespace(pk=3, m3u_account_id=4, m3u_account=SimpleNamespace(profiles=profiles))
     with caplog.at_level(logging.DEBUG):
-        assert slate.probe(SimpleNamespace(uuid='gone-channel'), stream) is None
+        assert slate.probe(SimpleNamespace(pk=8, uuid='gone-channel'), stream) is None
     urls.get_stream_info_for_switch.assert_not_called()
     pool.release_profile_slot.assert_called_once_with(21, redis)
     assert not any(r.levelno >= logging.WARNING for r in caplog.records)

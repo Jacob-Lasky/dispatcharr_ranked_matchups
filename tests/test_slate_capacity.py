@@ -57,7 +57,7 @@ def capacity(monkeypatch):
     profiles.filter.return_value.order_by.return_value = [profile]
     state.profile = profile
     state.stream = SimpleNamespace(pk=3, m3u_account_id=4, m3u_account=SimpleNamespace(profiles=profiles))
-    state.channel = SimpleNamespace(uuid='test-channel')
+    state.channel = SimpleNamespace(pk=7, uuid='test-channel')
     state.pool, state.redis, state.slate = pool, redis, slate
     monkeypatch.setattr(slate, '_run', lambda *a, **kw: (0, b'x' * 256))
     return state
@@ -592,3 +592,25 @@ def test_probe_room_wait(provider, stamps, now, active, expected):
     base = 1_000_000.0
     s.zsets['ranked_matchups:slate:provider_probes:line'] = {f'p{i}': base + t for i, t in enumerate(stamps)}
     assert s.slate._probe_room_wait(s.redis, 'line', active, 4, base + now) == expected
+
+
+def test_a_granted_probe_slot_moves_the_channel_back_in_the_walk(capacity):
+    s = capacity
+    assert s.slate.probe(s.channel, s.stream) is True
+    marks = [c.args for c in s.redis.zadd.call_args_list if c.args[0] == s.slate.PROBED_AT]
+    assert len(marks) == 1 and list(marks[0][1]) == ['7'], marks
+
+
+def test_a_check_that_found_no_slot_keeps_the_channels_place(capacity):
+    s = capacity
+    s.used = s.profile.max_streams - 1
+    assert s.slate.probe(s.channel, s.stream) is None
+    assert not [c for c in s.redis.zadd.call_args_list if c.args[0] == s.slate.PROBED_AT]
+
+
+def test_a_slot_whose_feed_lookup_fails_still_moves_the_channel_back(capacity):
+    s = capacity
+    sys.modules['apps.proxy.live_proxy.url_utils'].get_stream_info_for_switch.return_value = {'error': 'x'}
+    assert s.slate.probe(s.channel, s.stream) is None
+    assert [c for c in s.redis.zadd.call_args_list if c.args[0] == s.slate.PROBED_AT], \
+        'a channel that cannot be probed would take every freed slot'

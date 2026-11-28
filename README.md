@@ -45,6 +45,9 @@ own login is tried. When only the plugin's own recent probes keep a login over
 its limit, the provider is not asked again until enough of them are a minute
 old, or until a Dispatcharr session on that profile ends. A missing or unreadable count defers the probe. Insufficient
 capacity is unknown, never proof that a feed failed.
+The line has room for only a few background probes a minute, so they go to
+the channel that has waited longest for one; an idle channel whose feed
+played is left alone for 15 minutes before it waits for its next turn.
 Probes also defer while their M3U account is fetching/parsing, and re-check
 channel and stream existence immediately before asking Dispatcharr for a URL.
 When the Dispatcharr M3U Reservation Guard is installed, probes also supply an
