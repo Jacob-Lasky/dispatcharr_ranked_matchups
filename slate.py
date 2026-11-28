@@ -54,6 +54,17 @@ PROVIDER_SESSION_LINGER_SECONDS = 60
 # remembered count still asks for a fresh one first. JAKE-1309 (2026-11-28): 1,213 deferrals in 24 h, nearly
 # all "1 of 4 plus 2 recent" or "2 of 4 plus 2 recent", each a provider request.
 PROVIDER_ANSWER_SECONDS = PROVIDER_SESSION_LINGER_SECONDS
+# An idle channel whose feed decoded is not probed again for this long, while
+# its provider streams stay the same. A 4-connection line has room for about
+# two background probes a minute with nobody watching, so re-confirming every
+# healthy channel each minute kept it full and a dead feed waited its turn
+# behind them (JAKE-1312, 2026-11-28: 44 games, no probe in 8 minutes). DO NOT
+# shorten this to the idle cooldown: that is the starvation it prevents. A
+# channel someone is watching keeps the INTERVAL cadence regardless.
+LIVE_RECHECK_SECONDS = 900
+# Channel pk -> when it last got a probe slot. The walk serves the longest-
+# waiting channel first; a check that found no slot does not move it back.
+PROBED_AT = 'ranked_matchups:slate:probed_at'
 OWNER = 'ranked_matchups_slate'
 def cache_dir(data_dir=None):
     """Persistent data root; v3 can pass context['data_dir'] here directly."""
@@ -440,6 +451,11 @@ def _probe(channel, stream, redis):
     # preview key would let a concurrent preview reuse it and lose its slot
     # when the probe finishes. No preview/channel assignments are touched.
     try:
+        # Counted once a slot is granted, even if the feed lookup below fails,
+        # so a channel that cannot be probed rotates to the back instead of
+        # taking every freed slot (and a provider headroom request) each tick.
+        redis.zadd(PROBED_AT, {str(channel.pk): time.time()})
+        redis.expire(PROBED_AT, 2 * 86400)
         if line:
             # Counted from now, before the feed opens: an aborted probe only
             # makes the next check more cautious; a missed one could overrun.
@@ -698,6 +714,34 @@ def _recent_real_data(channel, active, real_ids):
         return False
 
 
+def _live_key(channel_pk):
+    return f'ranked_matchups:slate:live:{channel_pk}'
+
+
+def _feeds(stream_ids):
+    """The provider stream set a live verdict was reached on."""
+    return ','.join(sorted(str(pk) for pk in stream_ids))
+
+
+def _confirmed_live(redis, channels):
+    """Pks of channels whose feed decoded within LIVE_RECHECK_SECONDS on the
+    provider streams they still carry. A changed stream set is unverified."""
+    if not channels:
+        return set()
+    from apps.channels.models import ChannelStream
+    marks = redis.mget([_live_key(ch.pk) for ch in channels])
+    marked = {ch.pk: (m.decode() if isinstance(m, bytes) else m)
+              for ch, m in zip(channels, marks) if m is not None}
+    if not marked:
+        return set()
+    real = {pk: [] for pk in marked}
+    for channel_pk, stream_pk, props in ChannelStream.objects.filter(
+            channel_id__in=list(marked)).values_list('channel_id', 'stream_id', 'stream__custom_properties'):
+        if not (props or {}).get(OWNER):
+            real[channel_pk].append(stream_pk)
+    return {pk for pk, feeds in marked.items() if real[pk] and _feeds(real[pk]) == feeds}
+
+
 def reconcile(plugin, channel, game, now, settings=None):
     from apps.channels.models import Channel, ChannelStream, Stream
     from apps.m3u.models import M3UAccount, CUSTOM_M3U_ACCOUNT_NAME
@@ -785,10 +829,16 @@ def check(plugin, settings, scheduled=False):
     counts = {}
     redis = RedisClient.get_client()
     checked = 'ranked_matchups:slate:checked_at'
-    # Cooldowns keep active channels eligible every 10s and idle ones every
-    # 60s. Oldest-first across both classes prevents a slow active outage
-    # from consuming every tick and starving an idle pre-tune slate.
-    channels = sorted(channels, key=lambda ch: redis.zscore(checked, str(ch.pk)) or 0)
+    channels = list(channels)
+    # Probe slots are the scarce resource (about two a minute on an idle
+    # 4-connection line), so the channel that has waited longest for one goes
+    # first: a check that found no slot does not move it back (JAKE-1312).
+    # Last-checked breaks ties, so channels that never got a slot rotate and a
+    # slow active outage cannot consume every tick and starve an idle
+    # pre-tune slate.
+    channels.sort(key=lambda ch: (redis.zscore(PROBED_AT, str(ch.pk)) or 0,
+                                  redis.zscore(checked, str(ch.pk)) or 0))
+    confirmed = _confirmed_live(redis, channels) if scheduled else set()
     started = time.monotonic()
     for channel in channels:
         if scheduled and time.monotonic() - started >= 20:
@@ -800,9 +850,20 @@ def check(plugin, settings, scheduled=False):
             cooldown = f'ranked_matchups:slate:checked:{channel.pk}'
             if scheduled and redis.exists(cooldown):
                 continue
+            if channel.pk in confirmed and not active_stream(channel):
+                continue  # decoded recently on these feeds; see LIVE_RECHECK_SECONDS
             result = reconcile(plugin, channel, games[channel.tvg_id], datetime.now(timezone.utc), settings)
             counts[result] = counts.get(result, 0) + 1
-            redis.setex(cooldown, INTERVAL if active_stream(channel) else 60, '1')
+            # Active channels every 10 s, idle ones every 60 s. A check that
+            # found no probe slot cost no probe and asks again next tick, so
+            # the waiting channel is there when a slot frees.
+            redis.setex(cooldown, INTERVAL if result == 'unknown' or active_stream(channel) else 60, '1')
+            if result == 'live':
+                # A 'live' reconcile has just removed this channel's slate links.
+                redis.setex(_live_key(channel.pk), LIVE_RECHECK_SECONDS,
+                            _feeds(s.pk for s in channel.streams.all() if not _owned(s, channel)))
+            elif result == 'placeholder':
+                redis.delete(_live_key(channel.pk))
             redis.zadd(checked, {str(channel.pk): time.time()})
             redis.expire(checked, 2 * 86400)
         except Exception as exc:
