@@ -454,8 +454,7 @@ def _probe(channel, stream, redis):
         # Counted once a slot is granted, even if the feed lookup below fails,
         # so a channel that cannot be probed rotates to the back instead of
         # taking every freed slot (and a provider headroom request) each tick.
-        redis.zadd(PROBED_AT, {str(channel.pk): time.time()})
-        redis.expire(PROBED_AT, 2 * 86400)
+        _note_probe_slot(redis, channel)
         if line:
             # Counted from now, before the feed opens: an aborted probe only
             # makes the next check more cautious; a missed one could overrun.
@@ -485,6 +484,13 @@ def _probe(channel, stream, redis):
     finally:
         if release_profile_slot(profile.pk, redis) is False:
             logger.warning('probe slot release failed for profile %s; counter may be stale', profile.pk)
+
+
+def _note_probe_slot(redis, channel):
+    now = time.time()
+    redis.zadd(PROBED_AT, {str(channel.pk): now})
+    redis.zremrangebyscore(PROBED_AT, '-inf', now - 2 * 86400)  # reaped channels
+    redis.expire(PROBED_AT, 2 * 86400)
 
 
 def _xc_login(account, profile):
@@ -854,17 +860,21 @@ def check(plugin, settings, scheduled=False):
                 continue  # decoded recently on these feeds; see LIVE_RECHECK_SECONDS
             result = reconcile(plugin, channel, games[channel.tvg_id], datetime.now(timezone.utc), settings)
             counts[result] = counts.get(result, 0) + 1
-            # Active channels every 10 s, idle ones every 60 s. A check that
-            # found no probe slot cost no probe and asks again next tick, so
-            # the waiting channel is there when a slot frees.
-            redis.setex(cooldown, INTERVAL if result == 'unknown' or active_stream(channel) else 60, '1')
+            # The verdict first: the cooldown's active-stream read can raise.
             if result == 'live':
                 # A 'live' reconcile has just removed this channel's slate links.
                 redis.setex(_live_key(channel.pk), LIVE_RECHECK_SECONDS,
                             _feeds(s.pk for s in channel.streams.all() if not _owned(s, channel)))
-            elif result == 'placeholder':
+            elif result != 'unknown':
+                # A card attached (even with its switch pending), or the feed
+                # set changed or ended: no longer confirmed live.
                 redis.delete(_live_key(channel.pk))
+            # Active channels every 10 s, idle ones every 60 s. A check that
+            # found no probe slot cost no probe and asks again next tick, so
+            # the waiting channel is there when a slot frees.
+            redis.setex(cooldown, INTERVAL if result == 'unknown' or active_stream(channel) else 60, '1')
             redis.zadd(checked, {str(channel.pk): time.time()})
+            redis.zremrangebyscore(checked, '-inf', time.time() - 2 * 86400)  # reaped channels
             redis.expire(checked, 2 * 86400)
         except Exception as exc:
             # Exception text from transports can contain credential-bearing URLs.

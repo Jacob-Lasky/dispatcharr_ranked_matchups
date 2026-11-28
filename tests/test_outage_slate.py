@@ -151,6 +151,8 @@ class _ClockRedis:
         return self.z.get(key, {}).get(member)
     def zadd(self, key, mapping):
         self.z.setdefault(key, {}).update(mapping)
+    def zremrangebyscore(self, key, low, high):
+        self.z[key] = {m: v for m, v in self.z.get(key, {}).items() if v > high}
     def expire(self, *a):
         pass
 
@@ -202,19 +204,53 @@ def scenario_a_channel_confirmed_live_is_not_reprobed_while_idle(env):
     assert sorted(run({a.pk: 'live', b.pk: 'live', c.pk: 'live'})) == sorted([a.pk, b.pk, c.pk])
     clock[0] += 70  # past the 60 s idle cooldown
     assert run({}, active={b.pk}) == [b.pk], 'a confirmed-live idle channel took a probe turn'
-    clock[0] = 1000 + slate.LIVE_RECHECK_SECONDS + 10
+    clock[0] = 1910
     assert sorted(run({})) == sorted([a.pk, b.pk, c.pk]), 'a stale live verdict was never re-confirmed'
 
 
-def scenario_a_changed_feed_set_or_outage_ends_the_live_verdict(env):
-    slate, (a, b, c), clock, redis, run = _walk(env)
-    run({a.pk: 'live', b.pk: 'live', c.pk: 'live'})
-    other = env.m.Stream.objects.create(name='New feed', m3u_account=a.streams.first().m3u_account)
-    env.m.ChannelStream.objects.create(channel=a, stream=other, order=5)
+def scenario_a_live_verdict_holds_for_exactly_900_seconds(env):
+    slate, (a,), clock, redis, run = _walk(env, n=1)
+    assert run({a.pk: 'live'}) == [a.pk]
+    written = clock[0]  # the mark is written after reconcile returns
+    clock[0] = written + 899
+    assert run({}) == [], 'a live verdict expired early'
+    clock[0] = written + 900
+    assert run({}) == [a.pk], 'a live verdict outlived 900 s'
+
+
+def scenario_a_card_whose_cooldown_read_fails_still_ends_the_live_verdict(env):
+    import sys
+    from types import SimpleNamespace, ModuleType
+    slate, (a,), clock, redis, run = _walk(env, n=1)
+    run({a.pk: 'live'})
     clock[0] += 70
-    assert sorted(run({b.pk: 'placeholder'}, active={b.pk})) == sorted([a.pk, b.pk])
-    clock[0] += 70
-    assert sorted(run({})) == sorted([a.pk, b.pk]), 'an unverified feed set or a failed feed was skipped'
+    calls = []
+    def flaky(ch):  # present for the skip test, then the cooldown read fails
+        calls.append(ch.pk)
+        if len(calls) > 1:
+            raise TimeoutError('redis')
+        return {'stream_id': '1'}
+    utils = ModuleType('core.utils'); utils.RedisClient = SimpleNamespace(get_client=lambda: redis)
+    with patch.dict(sys.modules, {'core.utils': utils}), \
+         patch.object(slate, 'reconcile', return_value='switch_pending'), \
+         patch.object(slate, 'active_stream', side_effect=flaky), \
+         patch.object(slate.time, 'monotonic', side_effect=lambda: clock[0]), \
+         patch.object(slate.time, 'time', side_effect=lambda: clock[0]), \
+         patch.object(slate, 'cache_dir', return_value=__import__('pathlib').Path('/does-not-exist-w323')):
+        assert slate.check(env.plugin, {}, scheduled=True)['feeds'] == {'switch_pending': 1, 'error': 1}
+    assert len(calls) == 2, calls
+    assert redis.get(slate._live_key(a.pk)) is None, 'the card left the old live verdict in place'
+
+
+def scenario_old_walk_entries_are_pruned(env):
+    slate, (a,), clock, redis, run = _walk(env, n=1)
+    for key in (slate.PROBED_AT, 'ranked_matchups:slate:checked_at'):
+        redis.zadd(key, {'gone-old': clock[0] - 2 * 86400 - 1, 'gone-recent': clock[0] - 60})
+    run({a.pk: 'live'})
+    assert set(redis.z['ranked_matchups:slate:checked_at']) == {'gone-recent', str(a.pk)}
+    with patch.object(slate.time, 'time', side_effect=lambda: clock[0]):
+        slate._note_probe_slot(redis, a)
+    assert set(redis.z[slate.PROBED_AT]) == {'gone-recent', str(a.pk)}
 
 
 SCENARIOS = kit.collect_scenarios(globals())
