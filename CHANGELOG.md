@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.1.4
+
+- A viewer who tunes in to a matchup channel gets its first outage-card feed
+  check on the next check, about 10 seconds later (JAKE-1313). After a
+  conclusive check of a channel nobody is watching, the next check waits a
+  minute, and a channel that turned active inside that minute used to sit it
+  out. Whether the card then appears still depends on the IPTV line having
+  room for the probe.
+
 ## 2.1.3
 
 - A matchup channel whose feed has died gets its outage card sooner on a busy

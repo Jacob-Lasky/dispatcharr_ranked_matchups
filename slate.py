@@ -54,6 +54,10 @@ PROVIDER_SESSION_LINGER_SECONDS = 60
 # remembered count still asks for a fresh one first. JAKE-1309 (2026-11-28): 1,213 deferrals in 24 h, nearly
 # all "1 of 4 plus 2 recent" or "2 of 4 plus 2 recent", each a provider request.
 PROVIDER_ANSWER_SECONDS = PROVIDER_SESSION_LINGER_SECONDS
+# How long an idle channel waits between scheduled checks. A channel someone is
+# watching is checked every INTERVAL, even inside this window (_cooling_down).
+IDLE_COOLDOWN_SECONDS = 60
+IDLE_MARK = 'idle'  # the cooldown key's value for an idle wait
 # An idle channel whose feed decoded is not probed again for this long, while
 # its provider streams stay the same. A 4-connection line has room for about
 # two background probes a minute with nobody watching, so re-confirming every
@@ -821,6 +825,25 @@ def reconcile(plugin, channel, game, now, settings=None):
     return 'placeholder'
 
 
+def _cooling_down(mark, channel):
+    """Whether a scheduled check should skip `channel`, given the value of its
+    cooldown key (`mark`, None once it has expired).
+
+    A key written after an active or `unknown` check lives INTERVAL, so the
+    channel is due on the next tick anyway. An idle channel's key (IDLE_MARK) lives IDLE_COOLDOWN_SECONDS, and
+    a viewer who tunes in inside that window must not wait it out for the
+    outage card (JAKE-1313): an idle key holds back only a channel that is
+    still idle NOW. The active-stream read happens only for an idle key.
+    """
+    if mark is None:
+        return False
+    # Dispatcharr's get_client decodes replies (0.34.1); a bytes reply is
+    # decoded here too, as _confirmed_live does.
+    if (mark.decode() if isinstance(mark, bytes) else mark) != IDLE_MARK:
+        return True
+    return not active_stream(channel)
+
+
 def check(plugin, settings, scheduled=False):
     from apps.channels.models import Channel
     from core.utils import RedisClient
@@ -854,7 +877,7 @@ def check(plugin, settings, scheduled=False):
             continue
         try:
             cooldown = f'ranked_matchups:slate:checked:{channel.pk}'
-            if scheduled and redis.exists(cooldown):
+            if scheduled and _cooling_down(redis.get(cooldown), channel):
                 continue
             if channel.pk in confirmed and not active_stream(channel):
                 continue  # decoded recently on these feeds; see LIVE_RECHECK_SECONDS
@@ -871,8 +894,13 @@ def check(plugin, settings, scheduled=False):
                 redis.delete(_live_key(channel.pk))
             # Active channels every 10 s, idle ones every 60 s. A check that
             # found no probe slot cost no probe and asks again next tick, so
-            # the waiting channel is there when a slot frees.
-            redis.setex(cooldown, INTERVAL if result == 'unknown' or active_stream(channel) else 60, '1')
+            # the waiting channel is there when a slot frees. An idle key is
+            # marked so a channel that turns active inside it is not held
+            # back by it (_cooling_down).
+            if result == 'unknown' or active_stream(channel):
+                redis.setex(cooldown, INTERVAL, '1')
+            else:
+                redis.setex(cooldown, IDLE_COOLDOWN_SECONDS, IDLE_MARK)
             redis.zadd(checked, {str(channel.pk): time.time()})
             redis.zremrangebyscore(checked, '-inf', time.time() - 2 * 86400)  # reaped channels
             redis.expire(checked, 2 * 86400)
