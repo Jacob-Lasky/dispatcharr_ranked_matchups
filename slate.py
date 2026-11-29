@@ -54,8 +54,11 @@ PROVIDER_SESSION_LINGER_SECONDS = 60
 # remembered count still asks for a fresh one first. JAKE-1309 (2026-11-28): 1,213 deferrals in 24 h, nearly
 # all "1 of 4 plus 2 recent" or "2 of 4 plus 2 recent", each a provider request.
 PROVIDER_ANSWER_SECONDS = PROVIDER_SESSION_LINGER_SECONDS
-# How long an idle channel waits between scheduled checks. A channel someone is
-# watching is checked every INTERVAL, even inside this window (_cooling_down).
+# How long a check holds the channel back when its verdict was not `unknown`
+# and nobody was watching at the read right after it. A viewer tuning in ends
+# this hold for the next scheduled pass (_cooling_down). A `live` verdict's
+# mark (LIVE_RECHECK_SECONDS) is a separate hold that check() applies only
+# while the channel is idle on the same provider streams.
 IDLE_COOLDOWN_SECONDS = 60
 IDLE_MARK = 'idle'  # the cooldown key's value for an idle wait
 # An idle channel whose feed decoded is not probed again for this long, while
@@ -830,10 +833,11 @@ def _cooling_down(mark, channel):
     cooldown key (`mark`, None once it has expired).
 
     A key written after an active or `unknown` check lives INTERVAL, so the
-    channel is due on the next tick anyway. An idle channel's key (IDLE_MARK) lives IDLE_COOLDOWN_SECONDS, and
-    a viewer who tunes in inside that window must not wait it out for the
-    outage card (JAKE-1313): an idle key holds back only a channel that is
-    still idle NOW. The active-stream read happens only for an idle key.
+    channel is due on the next tick anyway. An idle channel's key (IDLE_MARK)
+    lives IDLE_COOLDOWN_SECONDS, and a viewer who tunes in inside that window
+    must not wait it out for the outage card (JAKE-1313): an idle key holds
+    back only a channel that is still idle NOW. The active-stream read happens
+    only for an idle key.
     """
     if mark is None:
         return False
@@ -892,11 +896,12 @@ def check(plugin, settings, scheduled=False):
                 # A card attached (even with its switch pending), or the feed
                 # set changed or ended: no longer confirmed live.
                 redis.delete(_live_key(channel.pk))
-            # Active channels every 10 s, idle ones every 60 s. A check that
-            # found no probe slot cost no probe and asks again next tick, so
-            # the waiting channel is there when a slot frees. An idle key is
-            # marked so a channel that turns active inside it is not held
-            # back by it (_cooling_down).
+            # An `unknown` verdict (no feed checked conclusively, as when no
+            # probe slot was free), or an active channel at this read, holds
+            # the channel back INTERVAL, so a channel waiting for a slot is
+            # there when one frees; any other verdict holds it
+            # IDLE_COOLDOWN_SECONDS. The idle key is marked so a channel that
+            # turns active inside it is not held back by it (_cooling_down).
             if result == 'unknown' or active_stream(channel):
                 redis.setex(cooldown, INTERVAL, '1')
             else:

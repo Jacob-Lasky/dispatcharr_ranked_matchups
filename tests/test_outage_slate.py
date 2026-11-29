@@ -262,7 +262,13 @@ def _tuned_in_during_idle_cooldown(env, decode):
     # right after it gets the feed check on the very next tick, even one that
     # comes less than INTERVAL after the idle check, not 60 s later.
     slate, (a, b), clock, redis, run = _walk(env, n=2, decode=decode)
+    written, setex = {}, redis.setex
+    def stamped(key, seconds, value):
+        written[key] = clock[0]; setex(key, seconds, value)
+    redis.setex = stamped
     assert sorted(run({a.pk: 'switch_pending', b.pk: 'switch_pending'})) == sorted([a.pk, b.pk])
+    # b stays idle as the control. Its mark is written after its reconcile.
+    mark = written[f'ranked_matchups:slate:checked:{b.pk}']
     clock[0] += 5
     # A conclusive verdict, so the key it leaves is the active one, not the
     # INTERVAL retry every `unknown` gets.
@@ -271,7 +277,11 @@ def _tuned_in_during_idle_cooldown(env, decode):
     assert run({a.pk: 'switch_pending'}, active={a.pk}) == [], 'an active channel was checked twice inside INTERVAL'
     clock[0] += slate.INTERVAL
     assert run({a.pk: 'switch_pending'}, active={a.pk}) == [a.pk], 'an active channel left the INTERVAL cadence'
-    assert run({}) == [], 'an idle channel lost its 60 s cooldown'
+    # A conclusive non-live verdict: `live` would add the 900 s live mark.
+    clock[0] = mark + 59
+    assert b.pk not in run({b.pk: 'switch_pending'}, seconds=0), 'an idle channel lost its 60 s cooldown'
+    clock[0] = mark + 60
+    assert b.pk in run({b.pk: 'switch_pending'}, seconds=0), 'an idle cooldown outlived 60 s'
 
 
 def scenario_a_channel_tuned_in_during_its_idle_cooldown_is_checked_on_the_next_tick(env):
