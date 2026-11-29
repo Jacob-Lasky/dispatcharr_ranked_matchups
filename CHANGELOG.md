@@ -3,7 +3,7 @@
 ## 2.1.4
 
 - A matchup channel a viewer tunes in to is due for its outage-card feed check
-  on the next scheduled pass (every 10 seconds), even while an idle cooldown
+  on the next scheduled pass, even while an idle cooldown
   is still running: the 60 seconds a conclusive check made while nobody was
   watching holds the channel back (JAKE-1313). It used to wait that cooldown
   out. Whether the card then appears still depends on the IPTV line having

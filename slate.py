@@ -896,7 +896,7 @@ def check(plugin, settings, scheduled=False):
                 # A card attached (even with its switch pending), or the feed
                 # set changed or ended: no longer confirmed live.
                 redis.delete(_live_key(channel.pk))
-            # An `unknown` verdict (no feed checked conclusively, as when no
+            # An `unknown` verdict (an inconclusive overall verdict, as when no
             # probe slot was free), or an active channel at this read, holds
             # the channel back INTERVAL, so a channel waiting for a slot is
             # there when one frees; any other verdict holds it
