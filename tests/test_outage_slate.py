@@ -118,7 +118,7 @@ def scenario_fair_scheduler_visits_later_channels(env):
     clock=[1000.0];scores={};seen=[]
     redis=Mock()
     redis.lock.return_value.acquire.return_value=True
-    redis.exists.return_value=False
+    redis.get.return_value=None  # no cooldown key: every channel due
     redis.mget.side_effect=lambda keys:[None]*len(keys)
     redis.zscore.side_effect=lambda key,pk:scores.get(pk)
     redis.zadd.side_effect=lambda key,values:scores.update(values)
@@ -131,20 +131,24 @@ def scenario_fair_scheduler_visits_later_channels(env):
 
 class _ClockRedis:
     """Dict-backed Redis with expiry on an injected clock (JAKE-1312)."""
-    def __init__(self, clock):
-        self.clock, self.kv, self.z = clock, {}, {}
+    def __init__(self, clock, decode=False):
+        self.clock, self.kv, self.z, self.decode = clock, {}, {}, decode
     def lock(self, *a, **kw):
         from types import SimpleNamespace
         return SimpleNamespace(acquire=lambda: True, release=lambda: None)
     def get(self, key):
         value, until = self.kv.get(key, (None, None))
-        return value if until is None or until > self.clock[0] else None
+        if until is not None and until <= self.clock[0]:
+            return None
+        # get_client(decode_responses=True), as Dispatcharr 0.34.1 builds it.
+        return value.decode() if self.decode and value is not None else value
     def mget(self, keys):
         return [self.get(k) for k in keys]
     def exists(self, key):
         return int(self.get(key) is not None)
     def setex(self, key, seconds, value):
-        self.kv[key] = (str(value).encode(), self.clock[0] + seconds)
+        # redis-py stores bytes as given and anything else as its str().
+        self.kv[key] = (value if isinstance(value, bytes) else str(value).encode(), self.clock[0] + seconds)
     def delete(self, key):
         self.kv.pop(key, None)
     def zscore(self, key, member):
@@ -157,7 +161,7 @@ class _ClockRedis:
         pass
 
 
-def _walk(env, n=3):
+def _walk(env, n=3, decode=False):
     """`n` published matchup channels and a scheduler driven on a fake clock.
     `run(verdicts, active=())` runs one scheduled check; reconcile answers from
     `verdicts` (channel pk -> result) and records the visit order."""
@@ -169,7 +173,7 @@ def _walk(env, n=3):
     chans = kit._publish(env, games, kit._settings())
     chans = [chans[f'ranked_matchups:CFB:{401 + i}'] for i in range(n)]
     clock = [1000.0]
-    redis = _ClockRedis(clock)
+    redis = _ClockRedis(clock, decode)
     utils = ModuleType('core.utils'); utils.RedisClient = SimpleNamespace(get_client=lambda: redis)
     def run(verdicts, active=(), seconds=1):
         seen = []
@@ -251,6 +255,41 @@ def scenario_a_changed_feed_set_or_outage_ends_the_live_verdict(env):
     assert sorted(run({b.pk: 'switch_pending'}, active={b.pk})) == sorted([a.pk, b.pk])
     clock[0] += 70
     assert sorted(run({})) == sorted([a.pk, b.pk]), 'an unverified feed set or a failed feed was skipped'
+
+
+def _tuned_in_during_idle_cooldown(env, decode):
+    # JAKE-1313: an idle check leaves a 60 s cooldown. A viewer who tunes in
+    # right after it gets the feed check on the very next tick, even one that
+    # comes less than INTERVAL after the idle check, not 60 s later.
+    slate, (a, b), clock, redis, run = _walk(env, n=2, decode=decode)
+    written, setex = {}, redis.setex
+    def stamped(key, seconds, value):
+        written[key] = clock[0]; setex(key, seconds, value)
+    redis.setex = stamped
+    assert sorted(run({a.pk: 'switch_pending', b.pk: 'switch_pending'})) == sorted([a.pk, b.pk])
+    # b stays idle as the control. Its mark is written after its reconcile.
+    mark = written[f'ranked_matchups:slate:checked:{b.pk}']
+    clock[0] += 5
+    # A conclusive verdict, so the key it leaves is the active one, not the
+    # INTERVAL retry every `unknown` gets.
+    assert run({a.pk: 'switch_pending'}, active={a.pk}) == [a.pk], \
+        'a newly watched channel waited out its idle cooldown'
+    assert run({a.pk: 'switch_pending'}, active={a.pk}) == [], 'an active channel was checked twice inside INTERVAL'
+    clock[0] += slate.INTERVAL
+    assert run({a.pk: 'switch_pending'}, active={a.pk}) == [a.pk], 'an active channel left the INTERVAL cadence'
+    # A conclusive non-live verdict: `live` would add the 900 s live mark.
+    clock[0] = mark + 59
+    assert b.pk not in run({b.pk: 'switch_pending'}, seconds=0), 'an idle channel lost its 60 s cooldown'
+    clock[0] = mark + 60
+    assert b.pk in run({b.pk: 'switch_pending'}, seconds=0), 'an idle cooldown outlived 60 s'
+
+
+def scenario_a_channel_tuned_in_during_its_idle_cooldown_is_checked_on_the_next_tick(env):
+    _tuned_in_during_idle_cooldown(env, decode=True)
+
+
+def scenario_a_tuned_in_channel_is_checked_with_a_bytes_redis_client(env):
+    _tuned_in_during_idle_cooldown(env, decode=False)
 
 
 def scenario_old_walk_entries_are_pruned(env):
@@ -390,3 +429,25 @@ def test_probe_rechecks_rows_after_reserving_a_slot(monkeypatch, caplog, missing
     pool.release_profile_slot.assert_called_once_with(21, redis)
     assert not any(r.levelno >= logging.WARNING for r in caplog.records)
     assert 'skipping probe' in caplog.text
+
+
+@pytest.mark.parametrize('mark, active, expected', [
+    (None, False, False),      # cooldown expired: due
+    (b'1', True, True),        # an active (or unknown-retry) key: its own INTERVAL
+    ('idle', True, False),     # tuned in during an idle wait: due now
+    ('idle', False, True),     # still idle: waits out the 60 s key
+    (b'idle', True, False),    # the same, from a client that does not decode
+    (b'idle', False, True),
+    ('1', True, True),
+])
+def test_cooling_down_follows_current_activity(mark, active, expected):
+    from types import SimpleNamespace
+    from dispatcharr_ranked_matchups import slate
+    reads = []
+    def active_stream(ch):
+        reads.append(ch)
+        return {'stream_id': '1'} if active else None
+    with patch.object(slate, 'active_stream', side_effect=active_stream):
+        assert slate._cooling_down(mark, SimpleNamespace(pk=1)) is expected
+    # Only an idle key costs an active-stream read.
+    assert len(reads) == (1 if mark in ('idle', b'idle') else 0)
