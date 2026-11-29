@@ -48,8 +48,9 @@ capacity is unknown, never proof that a feed failed.
 The line has room for only a few background probes a minute, so they go to
 the channel that has waited longest for one; an idle channel whose feed
 played is left alone for 15 minutes before it waits for its next turn.
-A channel someone starts watching is checked on the next pass, without
-waiting out the minute an idle channel rests between checks.
+A channel someone starts watching is due for a check on the next pass, even
+while the 60-second hold from a check made while nobody was watching is still
+running.
 Probes also defer while their M3U account is fetching/parsing, and re-check
 channel and stream existence immediately before asking Dispatcharr for a URL.
 When the Dispatcharr M3U Reservation Guard is installed, probes also supply an
