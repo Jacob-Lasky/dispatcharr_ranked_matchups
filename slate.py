@@ -69,6 +69,26 @@ IDLE_MARK = 'idle'  # the cooldown key's value for an idle wait
 # shorten this to the idle cooldown: that is the starvation it prevents. A
 # channel someone is watching keeps the INTERVAL cadence regardless.
 LIVE_RECHECK_SECONDS = 900
+# The background budget: for channels NOBODY is watching, one channel check
+# per provider login every BACKGROUND_ASK_SECONDS may ask the provider for
+# headroom, once per feed it probes (normally one feed, so about 1,234
+# requests a day per login). A watched channel's probe is exempt and keeps the
+# INTERVAL cadence. Without a budget every slot the line freed was taken at
+# once, so the request count was set by the line's capacity, not by what
+# needed checking (JAKE-1574, 2026-11-29: 3,494 player_api.php requests in
+# one UTC day). A request that only defers still spends the window: the
+# provider sees the request, not the probe.
+# Why 70 s: idle verdicts rarely change. JAKE-1574 sampled the live walk for
+# 22 min on 2026-11-30 (16 channels, 29 probes): 2 of 13 re-probes changed a
+# verdict, both a dead feed now playing, which a viewer tuning in finds at the
+# watched cadence anyway; none found a playing feed dead. A confirmed-live
+# idle channel already waits LIVE_RECHECK_SECONDS (15 min) for its re-check,
+# and a 13-channel walk at this rate revisits each channel in roughly 15 min.
+# 70 s is one linger window plus a tick, so a single-feed check's probe has
+# stopped counting (PROVIDER_SESSION_LINGER_SECONDS) by the next window. DO
+# NOT drop it to the line's capacity (about 30 s), which is the unbudgeted
+# behaviour.
+BACKGROUND_ASK_SECONDS = PROVIDER_SESSION_LINGER_SECONDS + INTERVAL
 # Channel pk -> when it last got a probe slot. The walk serves the longest-
 # waiting channel first; a check that found no slot does not move it back.
 PROBED_AT = 'ranked_matchups:slate:probed_at'
@@ -372,8 +392,13 @@ def active_stream(channel):
             (v.decode() if isinstance(v, bytes) else v) for k, v in data.items()}
 
 
-def probe(channel, stream):
-    """True = decodable video, False = failed feed, None = no safe probe slot."""
+def probe(channel, stream, watched=False, check=None):
+    """True = decodable video, False = failed feed, None = no safe probe slot.
+
+    `watched`: someone is on the channel now, so the probe is exempt from the
+    background budget (BACKGROUND_ASK_SECONDS). `check`: an id shared by the
+    probes of one channel check, so a window that check claimed covers each of
+    the channel's feeds, not only the first."""
     from core.utils import RedisClient
     if not stream.m3u_account:
         return False
@@ -398,16 +423,14 @@ def probe(channel, stream):
                        kind='task', channel=str(channel.uuid),
                        liveness_key='ranked_matchups:slate:probe') if scope else nullcontext())
         with owner:
-            return _probe(channel, stream, redis)
+            return _probe(channel, stream, redis, watched, check)
     finally:
         lock.release()
 
 
-def _probe(channel, stream, redis):
+def _probe(channel, stream, redis, watched=False, check=None):
     from apps.proxy.live_proxy.url_utils import get_stream_info_for_switch
     from apps.m3u.connection_pool import reserve_profile_slot, release_profile_slot
-    from apps.channels.models import Channel, Stream
-    from apps.m3u.models import M3UAccount
     profiles = stream.m3u_account.profiles.filter(is_active=True).order_by('-is_default', 'pk')
     # ONE provider-check budget across every profile, so reconcile's
     # PROBE_SECONDS + PROVIDER_CHECK_SECONDS per stream holds however many
@@ -431,6 +454,8 @@ def _probe(channel, stream, redis):
         sessions = _dispatcharr_sessions(candidate, redis) if xc else None
         if xc and _profile_held(redis, candidate.pk, sessions):
             continue
+        if xc and not watched and redis.exists(_budget_profile_key(candidate.pk)):
+            continue  # this login's background budget is spent; no request, no reservation
         # DO NOT save this copy. Keep one slot for a foreground tune, using
         # core's atomic INCR-first reservation rather than a racy capacity read.
         profile = copy(candidate)
@@ -439,19 +464,25 @@ def _probe(channel, stream, redis):
         if not reserve_profile_slot(profile, redis)[0]:
             continue
         try:
-            login = _xc_login(stream.m3u_account, candidate)
-            if login is None:
-                break
-            remaining = checks_until - time.monotonic()
-            if login and remaining >= 1 and _provider_has_headroom(
-                    login, stream.m3u_account, candidate.pk, redis, timeout=remaining,
-                    sessions=sessions):
-                line = login[3]
-                break
+            # Before the provider is asked: a request made for a probe this
+            # check rejects anyway would spend the budget.
+            gone = _unprobeable(channel, stream)
+            if not gone:
+                login = _xc_login(stream.m3u_account, candidate)
+                if login is None:
+                    break
+                remaining = checks_until - time.monotonic()
+                if login and remaining >= 1 and _provider_has_headroom(
+                        login, stream.m3u_account, candidate.pk, redis, timeout=remaining,
+                        sessions=sessions, watched=watched, check=check):
+                    line = login[3]
+                    break
         except BaseException:
             release_profile_slot(profile.pk, redis)
             raise
         release_profile_slot(profile.pk, redis)
+        if gone:
+            return None
     else:
         return None
     # This raw pool reservation belongs only to this probe. Publishing a user
@@ -466,14 +497,9 @@ def _probe(channel, stream, redis):
             # Counted from now, before the feed opens: an aborted probe only
             # makes the next check more cautious; a missed one could overrun.
             _note_probe(redis, line)
-        # The scheduler's objects can outlive an M3U refresh. Dispatcharr's
-        # switch lookup logs ERROR before returning its missing-row result;
-        # check fresh querysets after reserving, immediately before that call.
-        if (M3UAccount.objects.filter(pk=stream.m3u_account_id,
-                                     status__in=('fetching', 'parsing')).exists()
-                or not Channel.objects.filter(uuid=channel.uuid).exists()
-                or not Stream.objects.filter(pk=stream.pk).exists()):
-            logger.debug('skipping probe: channel/stream removed or M3U refresh in progress')
+        # Again immediately before the switch lookup: the provider request
+        # above can take seconds.
+        if _unprobeable(channel, stream):
             return None
         info = get_stream_info_for_switch(_key(channel), stream.pk, profile.pk)
         if 'error' in info:
@@ -491,6 +517,21 @@ def _probe(channel, stream, redis):
     finally:
         if release_profile_slot(profile.pk, redis) is False:
             logger.warning('probe slot release failed for profile %s; counter may be stale', profile.pk)
+
+
+def _unprobeable(channel, stream):
+    """The scheduler's objects can outlive an M3U refresh. Dispatcharr's switch
+    lookup logs ERROR before returning its missing-row result, so fresh
+    querysets are checked after reserving a slot and before that call."""
+    from apps.channels.models import Channel, Stream
+    from apps.m3u.models import M3UAccount
+    if (M3UAccount.objects.filter(pk=stream.m3u_account_id,
+                                 status__in=('fetching', 'parsing')).exists()
+            or not Channel.objects.filter(uuid=channel.uuid).exists()
+            or not Stream.objects.filter(pk=stream.pk).exists()):
+        logger.debug('skipping probe: channel/stream removed or M3U refresh in progress')
+        return True
+    return False
 
 
 def _note_probe_slot(redis, channel):
@@ -524,6 +565,29 @@ def _line_key(kind, line):
 
 def _profile_full_key(profile_pk):
     return f'ranked_matchups:slate:provider_full_profile:{profile_pk}'
+
+
+def _budget_profile_key(profile_pk):
+    return f'ranked_matchups:slate:provider_budget_profile:{profile_pk}'
+
+
+def _spend_background_ask(redis, line, profile_pk, check=None):
+    """Claim this login's background window for the next BACKGROUND_ASK_SECONDS
+    for the channel check `check`, which may then ask once per feed it probes:
+    a dead first feed must not leave a later one untried. False when another
+    check holds the window; the profile is then held for the rest of it so
+    `_probe` skips it before reserving."""
+    key = _line_key('budget', line)
+    if redis.set(key, check or os.urandom(4).hex(), nx=True, ex=BACKGROUND_ASK_SECONDS):
+        return True
+    if check is not None:
+        owner = redis.get(key)
+        if (owner.decode() if isinstance(owner, bytes) else owner) == check:
+            return True
+    left = redis.pttl(key)
+    # -2: it expired between the two calls; the next tick claims it.
+    redis.psetex(_budget_profile_key(profile_pk), left if left and left > 0 else 1000, '1')
+    return False
 
 
 def _note_probe(redis, line):
@@ -620,7 +684,7 @@ def _remembered_count(redis, line, profile_pk, sessions):
 
 
 def _provider_has_headroom(login, account, profile_pk, redis, timeout=PROVIDER_CHECK_SECONDS,
-                           sessions=None):
+                           sessions=None, watched=False, check=None):
     """False when the PROVIDER would have no connection left for a foreground tune.
 
     Dispatcharr's pool counts only its own reservations. An Xtream Codes
@@ -657,6 +721,11 @@ def _provider_has_headroom(login, account, profile_pk, redis, timeout=PROVIDER_C
     None) keeps the 30 s login hold and is never answered from memory. Every
     one of these only defers: a profile whose login was just changed can wait
     up to PROVIDER_SESSION_LINGER_SECONDS more.
+
+    A probe of a channel nobody is watching asks only when this login's
+    background window is free or already belongs to its channel check
+    (`_spend_background_ask`, BACKGROUND_ASK_SECONDS, JAKE-1574). The budget is read after the holds and
+    the remembered count, which cost no request, and before the request.
     """
     from ._util import http_get_json
     server, username, password, line = login
@@ -674,8 +743,10 @@ def _provider_has_headroom(login, account, profile_pk, redis, timeout=PROVIDER_C
             # now cannot let a probe run before one of them ages out.
             _hold_for_probes(redis, line, profile_pk, wait, sessions)
             return False
-    agent = account.get_user_agent()
+    agent = account.get_user_agent()  # before the claim: a failed DB read must not spend it
     headers = {'User-Agent': agent.user_agent} if getattr(agent, 'user_agent', None) else None
+    if not watched and not _spend_background_ask(redis, line, profile_pk, check):
+        return False
     data = http_get_json(requests, server.rstrip('/') + '/player_api.php', log=logger,
                          tag='ranked_matchups.slate', timeout=timeout,
                          params={'username': username, 'password': password}, headers=headers)
@@ -778,11 +849,12 @@ def reconcile(plugin, channel, game, now, settings=None):
         live, unknown = next(s for s in real if str(s.pk) == str(active['stream_id'])), False
     else:
         live, unknown = None, False
+        check = os.urandom(4).hex()  # one background window covers every feed below
         deadline = time.monotonic() + 120
         for stream in real:
             if time.monotonic() + PROBE_SECONDS + PROVIDER_CHECK_SECONDS > deadline:
                 return 'unknown'  # never outlive the 180s coordination lock
-            verdict = probe(channel, stream)
+            verdict = probe(channel, stream, watched=bool(active), check=check)
             if verdict is True:
                 live = stream
                 break

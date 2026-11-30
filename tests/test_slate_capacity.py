@@ -204,6 +204,10 @@ def provider(capacity, monkeypatch):
         s.opened += 1
         return 0, b'x' * 256
     monkeypatch.setattr(s.slate, '_run', decode)
+    # The headroom tests below run outside the background budget (JAKE-1574);
+    # the `budgeted` fixture puts it back.
+    s.spend = s.slate._spend_background_ask
+    monkeypatch.setattr(s.slate, '_spend_background_ask', lambda *a: True)
     return s
 
 
@@ -614,3 +618,171 @@ def test_a_slot_whose_feed_lookup_fails_still_moves_the_channel_back(capacity):
     assert s.slate.probe(s.channel, s.stream) is None
     assert [c for c in s.redis.zadd.call_args_list if c.args[0] == s.slate.PROBED_AT], \
         'a channel that cannot be probed would take every freed slot'
+
+
+@pytest.fixture
+def budgeted(clocked, monkeypatch):
+    """The clocked provider with the background budget in force (JAKE-1574)."""
+    s = clocked
+    monkeypatch.setattr(s.slate, '_spend_background_ask', s.spend)
+    def set_(key, value, nx=False, ex=None):
+        if nx and key in s.keys:
+            return None
+        s.redis.setex(key, ex, value)
+        return True
+    s.redis.set.side_effect = set_
+    s.creds = sys.modules['apps.m3u.credentials'].get_transformed_credentials
+    return s
+
+
+@pytest.mark.parametrize('active', [0, 1, 2])
+def test_background_probes_ask_the_provider_at_most_once_a_window(budgeted, active):
+    """JAKE-1574: 3,494 player_api.php requests on 2026-11-29, because every
+    slot the line freed went to a background probe at once. An hour of
+    saturated background demand now costs at most one request per login per
+    BACKGROUND_ASK_SECONDS, and each one still buys a probe when it fits."""
+    s = budgeted
+    s.reply['user_info']['active_cons'] = str(active)
+    asked = []
+    for _ in range(360):                                 # one hour of ticks
+        before = len(s.requests)
+        s.slate.probe(s.channel, s.stream)               # a new channel check each tick
+        if len(s.requests) > before:
+            asked.append(s.clock.now)
+        s.advance(10)
+    window = s.slate.BACKGROUND_ASK_SECONDS
+    assert all(b - a >= window for a, b in zip(asked, asked[1:])), asked
+    assert len(asked) >= 3600 // window - 1, len(asked)
+    assert s.opened == len(s.requests)
+
+
+def test_a_watched_channels_probe_is_exempt_from_the_budget(budgeted):
+    s = budgeted
+    assert s.slate.probe(s.channel, s.stream) is True    # spends the window
+    s.advance(10)
+    assert s.slate.probe(s.channel, s.stream) is None
+    assert len(s.requests) == 1
+    assert s.slate.probe(s.channel, s.stream, watched=True) is True
+    assert len(s.requests) == 2 and s.opened == 2 and s.used == 0 and not s.locked
+
+
+def test_a_spent_budget_skips_the_profile_before_reserving(budgeted):
+    """No reservation and no credential transform (it logs the credential-
+    bearing URL) while the window is spent."""
+    s = budgeted
+    assert s.slate.probe(s.channel, s.stream) is True
+    s.advance(10)
+    assert s.slate.probe(s.channel, s.stream) is None    # sets the profile hold
+    reserves, transforms = s.pool.reserve_profile_slot.call_count, s.creds.call_count
+    for _ in range(4):
+        s.advance(10)
+        assert s.slate.probe(s.channel, s.stream) is None
+    assert s.pool.reserve_profile_slot.call_count == reserves
+    assert s.creds.call_count == transforms
+    assert len(s.requests) == 1 and s.used == 0 and not s.locked
+
+
+def test_the_budget_frees_after_its_window(budgeted):
+    s = budgeted
+    window = s.slate.BACKGROUND_ASK_SECONDS
+    assert s.slate.probe(s.channel, s.stream) is True
+    s.advance(window - 1)
+    assert s.slate.probe(s.channel, s.stream) is None
+    s.advance(1)
+    assert s.slate.probe(s.channel, s.stream) is True
+    assert len(s.requests) == 2
+
+
+def test_a_deferral_from_the_remembered_count_spends_no_budget(budgeted):
+    """The holds and the remembered count cost no request, so they come
+    before the budget: a probe they defer leaves the window for one that can
+    run."""
+    s = budgeted
+    s.reply['user_info']['active_cons'] = '2'
+    assert s.slate.probe(s.channel, s.stream, watched=True) is True   # 2 + 0 + 2 <= 4
+    s.advance(5)
+    assert s.slate.probe(s.channel, s.stream) is None    # remembered 2 + 1 + 2 > 4
+    assert len(s.requests) == 1
+    assert not any(':provider_budget' in k for k in s.keys), 'a request-free deferral spent the budget'
+    s.advance(s.slate.PROVIDER_SESSION_LINGER_SECONDS)   # the watched probe aged out
+    s.reply['user_info']['active_cons'] = '1'
+    assert s.slate.probe(s.channel, s.stream) is True
+    assert len(s.requests) == 2
+
+
+def test_a_request_that_only_defers_spends_the_budget(budgeted):
+    """The provider sees the request, whatever it answers."""
+    s = budgeted
+    assert s.slate.PROVIDER_FULL_SECONDS < s.slate.BACKGROUND_ASK_SECONDS
+    s.reply['user_info']['active_cons'] = '3'            # full by the provider's own count
+    assert s.slate.probe(s.channel, s.stream) is None
+    s.advance(s.slate.PROVIDER_FULL_SECONDS)             # the full-line hold ends
+    s.reply['user_info']['active_cons'] = '1'
+    assert s.slate.probe(s.channel, s.stream) is None
+    assert len(s.requests) == 1
+
+
+def test_one_window_covers_every_feed_of_its_channel_check(budgeted):
+    """Codex round 1: a dead first feed spent the window and the next check
+    started from it again, so a later playing feed was never tried while
+    nobody watched. The check that claimed the window may ask once per feed."""
+    s = budgeted
+    assert s.slate.probe(s.channel, s.stream, check='c1') is True
+    s.advance(10)
+    assert s.slate.probe(s.channel, s.stream, check='c1') is True   # 1 + 1 + 2 <= 4
+    assert len(s.requests) == 2
+    assert s.slate.probe(s.channel, s.stream, check='c2') is None   # another check
+    assert len(s.requests) == 2 and s.opened == 2 and s.used == 0
+
+
+def test_a_second_profile_on_the_login_shares_its_window(budgeted):
+    s = budgeted
+    first, second = SimpleNamespace(pk=4, max_streams=4), SimpleNamespace(pk=6, max_streams=4)
+    profiles = s.stream.m3u_account.profiles.filter.return_value.order_by
+    profiles.return_value = [first]
+    assert s.slate.probe(s.channel, s.stream) is True
+    s.advance(10)
+    profiles.return_value = [second]                     # same login, other profile
+    assert s.slate.probe(s.channel, s.stream) is None
+    assert len(s.requests) == 1
+    logins = {4: ('http://provider.test', 'user', 'secret'), 6: ('http://provider.test', 'other', 'b')}
+    s.creds.side_effect = lambda acct, prof: logins[prof.pk]
+    profiles.return_value = [SimpleNamespace(pk=7, max_streams=4)]
+    logins[7] = logins[6]
+    assert s.slate.probe(s.channel, s.stream) is True    # control: its own login has its own window
+    assert [kw['params']['username'] for _, kw in s.requests] == ['user', 'other']
+
+
+def test_a_probe_rejected_before_asking_spends_no_window(budgeted):
+    """Codex round 1: an M3U refresh in progress (every few hours) rejected the
+    probe only after the provider request, spending the window for nothing."""
+    s = budgeted
+    refreshing = sys.modules['apps.m3u.models'].M3UAccount.objects.filter.return_value.exists
+    refreshing.return_value = True
+    assert s.slate.probe(s.channel, s.stream) is None
+    assert s.requests == [] and s.used == 0 and not s.locked
+    assert not any(':provider_budget' in k for k in s.keys)
+    refreshing.return_value = False
+    assert s.slate.probe(s.channel, s.stream) is True
+
+
+def test_a_rejected_probe_releases_its_slot_once_even_if_the_release_fails(budgeted):
+    """Codex round 2: the early return released inside the try, so a release
+    that raised was released again by the handler."""
+    s = budgeted
+    sys.modules['apps.m3u.models'].M3UAccount.objects.filter.return_value.exists.return_value = True
+    s.pool.release_profile_slot.side_effect = ConnectionError('reply lost')
+    with pytest.raises(ConnectionError):
+        s.slate.probe(s.channel, s.stream)
+    assert s.pool.release_profile_slot.call_count == 1 and not s.locked
+
+
+def test_a_failed_user_agent_read_spends_no_window(budgeted):
+    """Codex round 2: the window is claimed only once the request is ready."""
+    s = budgeted
+    def broken():
+        raise RuntimeError('db down')
+    s.stream.m3u_account.get_user_agent = broken
+    with pytest.raises(RuntimeError):
+        s.slate.probe(s.channel, s.stream)
+    assert not any(':provider_budget' in k for k in s.keys) and s.used == 0

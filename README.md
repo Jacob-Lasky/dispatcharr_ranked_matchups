@@ -48,6 +48,9 @@ capacity is unknown, never proof that a feed failed.
 The line has room for only a few background probes a minute, so they go to
 the channel that has waited longest for one; an idle channel whose feed
 played is left alone for 15 minutes before it waits for its next turn.
+Checks of channels nobody is watching share a budget: one channel check per
+provider login every 70 seconds may ask the provider, once per feed it tries.
+A channel someone is watching is not limited by it.
 A channel someone starts watching is due for a check on the next pass, even
 while the 60-second hold from a check made while nobody was watching is still
 running.
