@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.1.5
+
+- The outage-card feed check asks the IPTV provider (`player_api.php`) far
+  less often (JAKE-1574). Checks of matchup channels nobody is watching now
+  share a budget: one channel check per provider login every 70 seconds may
+  ask, once per feed it tries (about 1,234 requests a day when channels have
+  one feed each), where before every connection the line freed was used at
+  once (3,494 requests on 2026-11-29). A channel someone is watching keeps its
+  10-second check. An idle channel's card can take longer to appear on a busy
+  evening: on a 13-channel slate each idle channel is revisited roughly every
+  15 minutes. A probe is also turned away before the provider is asked while
+  its M3U account is refreshing.
+
 ## 2.1.4
 
 - A matchup channel a viewer tunes in to is due for its outage-card feed check

@@ -18,12 +18,16 @@ def _setup(env):
     return ch, stream, game
 
 
-def _check(env, ch, game, responses, active=None, switch_ok=True):
+def _check(env, ch, game, responses, active=None, switch_ok=True, flags=None):
     # On old main the real action returns Unknown action and changes no rows.
     if 'check_feeds' not in env.plugin._ACTION_HANDLERS:
         return env.plugin.Plugin.run(None, 'check_feeds', {}, {'settings': {}})
     from dispatcharr_ranked_matchups import slate
-    with patch.object(slate, 'probe', side_effect=lambda c, s: responses[s.id]), \
+    def probe(c, s, watched=False, check=None):
+        if flags is not None:
+            flags.append((watched, check))
+        return responses[s.id]
+    with patch.object(slate, 'probe', side_effect=probe), \
          patch.object(slate, 'render', return_value='http://127.0.0.1:17985/' + 'a' * 64 + '.ts'), \
          patch.object(slate, 'active_stream', return_value=active), \
          patch.object(slate, 'switch', return_value=switch_ok) as switched:
@@ -76,6 +80,30 @@ def scenario_mixed_real_streams_keep_normal_failover(env):
     result = _check(env,ch,game,{stream.pk:False,other.pk:True},active={'stream_id':str(stream.pk)})
     assert set(ch.streams.values_list('pk',flat=True)) == {stream.pk,other.pk}
     assert result[1] == [], 'normal real-to-real failover must remain owned by Dispatcharr'
+
+
+def scenario_only_a_watched_channels_probe_skips_the_background_budget(env):
+    # JAKE-1574: a probe is budgeted unless someone is on the channel now.
+    ch, stream, game = _setup(env)
+    flags = []
+    _check(env, ch, game, {stream.id: False}, flags=flags)
+    sl = ch.streams.exclude(pk=stream.pk).first()
+    _check(env, ch, game, {stream.id: False}, active={'stream_id': str(sl.pk)}, flags=flags)
+    assert [watched for watched, _ in flags] == [False, True], flags
+
+
+def scenario_one_channel_check_shares_its_budget_window_across_feeds(env):
+    # Codex round 1 (JAKE-1574): every feed of one check carries the same id,
+    # and the next check a new one.
+    ch, stream, game = _setup(env)
+    other = env.m.Stream.objects.create(name='Other feed', m3u_account=stream.m3u_account)
+    env.m.ChannelStream.objects.create(channel=ch, stream=other, order=1)
+    flags = []
+    _check(env, ch, game, {stream.pk: False, other.pk: None}, flags=flags)
+    _check(env, ch, game, {stream.pk: False, other.pk: None}, flags=flags)
+    checks = [check for _, check in flags]
+    assert len(checks) == 4 and checks[0] == checks[1] and checks[2] == checks[3], checks
+    assert checks[0] != checks[2] and all(checks), checks
 
 
 def scenario_finished_game_detaches_without_probing(env):
