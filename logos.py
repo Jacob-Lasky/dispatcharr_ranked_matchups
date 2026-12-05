@@ -668,8 +668,8 @@ def delete_orphan_logo_rows(logo_dir: str) -> int:
     A row is deleted only when its url is a file of ours under `logo_dir`
     (owned_logo_rows, league badge rows included: the sweep never unlinks a
     badge, but a badge row whose file is missing for another reason goes too,
-    and the next apply that needs that badge downloads it and creates a new
-    row for the same url), that file does not exist, and its id is not in
+    and a later apply that downloads that badge creates a new row for the
+    same url), that file does not exist, and its id is not in
     referenced_logo_ids(). The delete re-checks Channel.logo
     in its own query. Every FK to Logo is SET_NULL, so a reference added
     between the read and the delete loses only a logo whose image was already
