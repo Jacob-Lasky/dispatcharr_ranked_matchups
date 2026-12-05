@@ -73,6 +73,9 @@ class ChannelOverride(models.Model):
     channel_group = models.ForeignKey(
         ChannelGroup, on_delete=models.SET_NULL, null=True, blank=True, related_name="+",
     )
+    logo = models.ForeignKey(
+        Logo, on_delete=models.SET_NULL, null=True, blank=True, related_name="+",
+    )
 
 
 class ChannelProfile(models.Model):

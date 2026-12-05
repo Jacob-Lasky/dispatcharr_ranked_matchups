@@ -606,6 +606,90 @@ class ThumbCache:
         return len(stale)
 
 
+def referenced_logo_ids() -> set:
+    """Ids of every Logo row something in Dispatcharr still shows.
+
+    The ONE answer to "is this logo in use" for both the file sweep's keep set
+    and delete_orphan_logo_rows, so the two cannot disagree:
+    - Channel.logo;
+    - ChannelOverride.logo, a user's override the outputs show in place of
+      Channel.logo (only on a Dispatcharr that has the model; older builds
+      lack it, and a missing model must not fail the apply);
+    - a DVR Recording's `poster_logo_id` (custom_properties), which Dispatcharr
+      sets to the recorded channel's logo and keeps after the game leaves the
+      slate. On Tower 5 of 9 recordings pointed at a matchup logo (JAKE-1673).
+    """
+    from apps.channels.models import Channel, Recording
+
+    ids = set(Channel.objects.filter(logo__isnull=False).values_list("logo_id", flat=True))
+    try:
+        from apps.channels.models import ChannelOverride
+    except ImportError:
+        pass
+    else:
+        ids |= set(
+            ChannelOverride.objects.filter(logo__isnull=False).values_list("logo_id", flat=True)
+        )
+    for props in Recording.objects.values_list("custom_properties", flat=True):
+        poster = (props or {}).get("poster_logo_id") if isinstance(props, dict) else None
+        if isinstance(poster, int):
+            ids.add(poster)
+    return ids
+
+
+def owned_logo_rows(logo_dir: str) -> list:
+    """(id, url) of every Logo row whose url is a file of ours in logo_dir."""
+    from apps.channels.models import Logo
+
+    prefix = os.path.join(logo_dir, LOGO_FILENAME_PREFIX)
+    return list(Logo.objects.filter(url__startswith=prefix).values_list("id", "url"))
+
+
+def referenced_logo_filenames(logo_dir: str) -> frozenset:
+    """File names of our logo files that a referenced_logo_ids() row points at."""
+    in_use = referenced_logo_ids()
+    return frozenset(
+        os.path.basename(url) for pk, url in owned_logo_rows(logo_dir) if pk in in_use
+    )
+
+
+def delete_orphan_logo_rows(logo_dir: str) -> int:
+    """Delete our matchup Logo rows whose file is gone and nothing points at.
+
+    Called right after sweep_stale_logo_files. The sweep unlinks the file of a
+    game that left the slate, but its Logo row stayed, and Dispatcharr's logo
+    endpoint logs an ERROR ("logo file not found or unsafe path") for every
+    request of a row whose local file is missing. Jellyfin keeps a dropped
+    channel until its own guide refresh and asks for its image hourly, so each
+    slate turnover produced that ERROR (JAKE-1673: 869 of 894 owned rows were
+    orphans). Without the row the same request is a plain 404, which is what a
+    finished game's logo should be.
+
+    A row is deleted only when its url is a file of ours under `logo_dir`
+    (owned_logo_rows, league badge rows included: the sweep never unlinks a
+    badge, but a badge row whose file is missing for another reason goes too,
+    and a later apply that downloads that badge creates a new row for the
+    same url), that file does not exist, and its id is not in
+    referenced_logo_ids(). The delete re-checks Channel.logo
+    in its own query. Every FK to Logo is SET_NULL, so a reference added
+    between the read and the delete loses only a logo whose image was already
+    gone.
+
+    Returns the number of Logo rows deleted.
+    """
+    from apps.channels.models import Logo
+
+    in_use = referenced_logo_ids()
+    gone = [
+        pk for pk, url in owned_logo_rows(logo_dir)
+        if pk not in in_use and not os.path.exists(url)
+    ]
+    if not gone:
+        return 0
+    _, per_model = Logo.objects.filter(pk__in=gone, channels__isnull=True).delete()
+    return per_model.get(Logo._meta.label, 0)
+
+
 def sweep_stale_logo_files(live_markers: set[str], logo_dir: str, *,
                            keep_filenames: frozenset = frozenset()) -> int:
     """Delete owned matchup files whose marker isn't live.
