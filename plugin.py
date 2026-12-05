@@ -9146,13 +9146,11 @@ def _action_apply(settings: Dict[str, Any]) -> Dict[str, Any]:
             .values_list("tvg_id", flat=True)
         )
     if matchup_logos_enabled and not dry_run and target_group is not None:
-        referenced_logo_files = frozenset(
-            os.path.basename(url) for url in Channel.objects.filter(
-                logo__url__startswith=os.path.join(
-                    logo_dir, matchup_logos.LOGO_FILENAME_PREFIX,
-                ),
-            ).values_list("logo__url", flat=True) if url
-        )
+        # Every Logo row Dispatcharr still shows (a channel's, a user's
+        # override, a DVR recording's poster) keeps its file:
+        # referenced_logo_ids is the one authority, shared with
+        # delete_orphan_logo_rows below.
+        referenced_logo_files = matchup_logos.referenced_logo_filenames(logo_dir)
 
     # Persist the LLM-description cache, pruned to live_markers so the file
     # stays bounded. Saved outside the atomic block: the sidecar JSON file is
@@ -9163,10 +9161,14 @@ def _action_apply(settings: Dict[str, Any]) -> Dict[str, Any]:
 
     # Persist the SportsDB thumb-URL cache and sweep stale matchup logo files
     # from the watched logo directory. Both prune to live_markers so disk usage doesn't grow
-    # unbounded across many refresh cycles. Logo rows pointing at deleted
-    # files are left for Dispatcharr's own cleanup_unused_logos endpoint:
-    # deleting them here would race with concurrent UI reads.
+    # unbounded across many refresh cycles. Then delete our Logo rows whose
+    # file is gone and that nothing points at: a row left behind makes every
+    # request for it (Jellyfin re-asks hourly for a channel it has not dropped
+    # yet) log an ERROR in Dispatcharr instead of a plain 404 (JAKE-1673).
+    # DO NOT replace this with Dispatcharr's cleanup_unused_logos endpoint: it
+    # deletes EVERY logo no channel uses, the user's and the M3U's included.
     stale_logo_files_swept = 0
+    stale_logo_rows_deleted = 0
     if matchup_logos_enabled and not dry_run and thumb_cache is not None:
         thumb_cache.prune(live_markers)
         thumb_cache.save()
@@ -9178,6 +9180,7 @@ def _action_apply(settings: Dict[str, Any]) -> Dict[str, Any]:
         stale_logo_files_swept = matchup_logos.sweep_stale_logo_files(
             live_markers, logo_dir, keep_filenames=referenced_logo_files,
         )
+        stale_logo_rows_deleted = matchup_logos.delete_orphan_logo_rows(logo_dir)
 
     prefix = "[dry] " if dry_run else ""
     rename_msg = ""
@@ -9213,7 +9216,8 @@ def _action_apply(settings: Dict[str, Any]) -> Dict[str, Any]:
             f" + {matchup_logos_gamethumbs} game-thumbs, "
             f"{matchup_logos_badge} league badge, "
             f"{matchup_logos_fallback} source-channel, "
-            f"{stale_logo_files_swept} stale swept."
+            f"{stale_logo_files_swept} stale swept"
+            f" ({stale_logo_rows_deleted} rows)."
         )
     # Never let the different-matchup gate (#162) drop streams silently: a gate
     # that starts eating real feeds has to be visible somewhere. Logged always,
@@ -11966,7 +11970,7 @@ class Plugin:
     # it defines __version__ (so this attr can't source it without a circular
     # import). tests/test_version_consistency.py enforces the three-way match;
     # if you bump one, bump all three or that test fails.
-    version = "2.1.5"
+    version = "2.1.6"
 
     def __init__(self):
         # v3 owns the one persistent service. Every web worker still installs

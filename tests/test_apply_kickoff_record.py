@@ -1030,6 +1030,72 @@ def scenario_witness_a_kept_channels_logo_file_is_not_swept(env):
         logos.resolve_thumb_url, logos.league_id_for = saved
 
 
+def scenario_orphan_logo_rows_go_with_their_files(env):
+    """JAKE-1673: the sweep unlinked a finished game's logo file but left its
+    Logo row, and Dispatcharr logs an ERROR for every request of a row whose
+    file is gone (Jellyfin re-asks hourly until its guide drops the channel).
+    Apply now deletes our rows whose file is gone and that nothing points at,
+    and keeps every other row: a live file's, a channel's, a ChannelOverride's,
+    a DVR recording poster's, and any row outside our filename prefix. A file
+    an override or a recording poster shows is kept by the sweep too. Logo lookups are stubbed to misses."""
+    import importlib
+    m = env.m
+    logos = importlib.import_module(env.plugin.__name__.rsplit(".", 1)[0] + ".logos")
+    saved = (logos.resolve_thumb_url, logos.league_id_for)
+    logos.resolve_thumb_url = lambda *a, **k: None
+    logos.league_id_for = lambda *a, **k: None
+    try:
+        with_logos = {"enable_matchup_logos": True, "gamethumbs_base_url": ""}
+        user_ch = _seed_source_channel(env)[0]
+        _publish(env, [_game(415, user_ch.id)], settings=_settings(**with_logos))
+        d = env.plugin.storage.logos_dir
+
+        def owned(marker, write):
+            path = os.path.join(d, logos.marker_to_filename(f"ranked_matchups:CFB:{marker}"))
+            if write:
+                with open(path, "wb") as f:
+                    f.write(b"jpg")
+            return m.Logo.objects.create(name=f"logo {marker}", url=path)
+
+        swept_now = owned(999, write=True)      # game left: file swept this apply
+        long_gone = owned(998, write=False)     # file swept by an earlier apply
+        live = owned(415, write=True)           # live game's file, no channel yet
+        on_channel = owned(997, write=False)    # file gone, but a channel uses it
+        m.Channel.objects.create(name="Mine", channel_number=11, logo_id=on_channel.id,
+                                 channel_group=user_ch.channel_group)
+        on_override = owned(996, write=True)    # a user's override shows it
+        overridden = m.Channel.objects.create(name="Mine 2", channel_number=12,
+                                              channel_group=user_ch.channel_group)
+        m.ChannelOverride.objects.create(channel=overridden, logo_id=on_override.id)
+        gone_override = owned(995, write=False)  # override, file already gone
+        overridden_too = m.Channel.objects.create(name="Mine 3", channel_number=13,
+                                                  channel_group=user_ch.channel_group)
+        m.ChannelOverride.objects.create(channel=overridden_too, logo_id=gone_override.id)
+        # A DVR recording keeps its poster_logo_id after its game leaves.
+        poster = owned(994, write=True)
+        gone_poster = owned(993, write=False)
+        for logo in (poster, gone_poster):
+            m.Recording.objects.create(
+                channel=user_ch, start_time=_now() - timedelta(days=2),
+                end_time=_now() - timedelta(days=2) + timedelta(hours=3),
+                custom_properties={"status": "completed", "poster_logo_id": logo.id},
+            )
+        foreign = m.Logo.objects.create(name="someone else's", url=os.path.join(d, "other.jpg"))
+
+        result = _apply(env, [_game(415, user_ch.id)], **with_logos)
+        left = set(m.Logo.objects.values_list("id", flat=True))
+        assert swept_now.id not in left and long_gone.id not in left, left
+        assert {live.id, on_channel.id, on_override.id, gone_override.id, poster.id,
+                gone_poster.id, foreign.id} <= left, left
+        assert m.ChannelOverride.objects.get(channel=overridden_too).logo_id == gone_override.id
+        assert os.path.exists(on_override.url), "the sweep took a file an override shows"
+        assert os.path.exists(poster.url), "the sweep took a recording's poster"
+        assert not os.path.exists(swept_now.url), "the sweep itself must still run"
+        assert "(2 rows)" in result["message"], result["message"]
+    finally:
+        logos.resolve_thumb_url, logos.league_id_for = saved
+
+
 def scenario_a_dry_run_writes_no_record(env):
     """A dry run on a fresh install writes no state file, and one after a real
     apply leaves it byte for byte, even when the slate it rehearses would

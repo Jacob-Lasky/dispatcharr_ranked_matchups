@@ -391,6 +391,7 @@ def test_quota_refresh_holds_previous_games_with_one_warning(
                     label=src.sport_label, prefix=src.sport_prefix, cfbd_id=401, channel_id=5)])
     calls, queue = http
     queue.append(QUOTA)
+    started = datetime.now(UTC)
     for _ in range(2):  # the first 429 and the already-known quota wait
         caplog.clear()
         with caplog.at_level(logging.WARNING):
@@ -400,7 +401,12 @@ def test_quota_refresh_holds_previous_games_with_one_warning(
         assert warnings[0].levelno == logging.WARNING
         assert warnings[0].exc_info is None
         assert 'held' in warnings[0].getMessage()
-        assert '2026-12-01' in warnings[0].getMessage()
+        # This refresh runs on the real clock, so the reset is the first of the
+        # month after TODAY. A literal date passed with that month (JAKE-1673:
+        # '2026-12-01' failed every run from 2026-12-01 on).
+        # Either side of a month boundary the run may straddle.
+        resets = {college._next_reset(t).date().isoformat() for t in (started, datetime.now(UTC))}
+        assert any(r in warnings[0].getMessage() for r in resets), resets
         assert result['status'] != 'error'
         if prior:
             assert [g['home'] for g in read()['games']] == ['Alabama']

@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.1.6
+
+- With matchup logos enabled, a non-dry-run apply now deletes the matchup logo
+  rows the plugin created once their image file is gone and nothing uses them
+  (JAKE-1673). The sweep
+  already deleted a finished game's logo file but left its row, so a client
+  that still listed the channel (Jellyfin re-fetches channel images hourly
+  until its next guide refresh) made Dispatcharr log an ERROR, "logo file not
+  found or unsafe path", on every request. The same request is now a plain
+  404. On Tower 869 of the plugin's 894 logo rows were such orphans; the first
+  apply after upgrading removes them. A row is left alone when its url is not
+  one of the plugin's files, or when a channel, a channel override or a DVR
+  recording's poster uses it. The apply summary reports the count as
+  `N stale swept (M rows)`.
+- The file sweep now also keeps a logo a user set through a channel override,
+  and a recording's poster image, as it already kept a channel's logo. Before,
+  a recording of a game that had left the slate lost its poster image.
+
 ## 2.1.5
 
 - The outage-card feed check asks the IPTV provider (`player_api.php`) far
