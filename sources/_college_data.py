@@ -9,12 +9,14 @@ late October). So the month's pool was gone within days and every /rankings call
 `Monthly call quota exceeded.` until the reset: on 2026-11-09 the November pool had been empty
 since November 1.
 
-The budget now. Nine questions, whatever the lookahead: NCAAF /rankings, the season's /games
-and the season's /lines (ONE question, not one per week: a 90-day lookahead once asked eleven);
-NCAAM /rankings, the window's /games and /lines, and three season /games chunks. Each answer is
+The budget now. Ten questions, whatever the lookahead: NCAAF /rankings, the season's /games
+and the season's /lines (ONE question, not one per week: a 90-day lookahead once asked eleven),
+and the postseason's /games (the College Football Playoff, JAKE-2341 — one seasonal question,
+not one per round); NCAAM /rankings, the window's /games and /lines, and three season /games
+chunks. Each answer is
 kept for FRESH_FOR (24 h since #363; 12 h before), as are weekly polls (POLL_FRESH_FOR).
 A month of two-hourly refreshes with a moving 90-day window measured 498 calls at 12 h and
-measures 281 at 24 h (`tests/test_college_budget.py`): the season's games and lines
+measures ~312 at 24 h (`tests/test_college_budget.py`): the season's games and lines
 change once a game day is played, and a spread a day old still says who is favoured.
 Every outbound attempt, successful or not, is also reserved on disk against a
 750-attempt monthly ceiling shared by both APIs through the key. This leaves

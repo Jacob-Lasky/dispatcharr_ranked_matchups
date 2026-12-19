@@ -1375,6 +1375,12 @@ def score_game(signals: GameSignals, weights: Weights, *,
             "QUARTER_FINALS": 2.5, "QUARTER_FINAL": 2.5,
             "ROUND_OF_16": 1.5, "LAST_16": 1.5,
             "ROUND_OF_32": 1.0, "LAST_32": 1.0,
+            # College Football Playoff first round (sources/ncaaf.py's
+            # NcaafPlayoffSource): same band as a Round of 16, its own key
+            # and label because "Round of 16" is factually wrong for the
+            # 12-team bracket's four games between seeds 5-12. The CFP's
+            # other three rounds reuse the knockout labels above.
+            "CFP_FIRST_ROUND": 1.5,
             "PLAYOFF_ROUND": 1.0, "PLAYOFFS": 1.0,
             # Field events (F1 GP, NASCAR race, golf tour weekly
             # events). These have no two-team head-to-head
@@ -1717,6 +1723,7 @@ _TOURNAMENT_STAGE_LABELS: Dict[str, str] = {
     "QUARTER_FINALS": "Quarterfinal", "QUARTER_FINAL": "Quarterfinal",
     "ROUND_OF_16": "Round of 16", "LAST_16": "Round of 16",
     "ROUND_OF_32": "Round of 32", "LAST_32": "Round of 32",
+    "CFP_FIRST_ROUND": "CFP First Round",
     "PLAYOFF_ROUND": "Playoff", "PLAYOFFS": "Playoff",
     "EVENT": "Event",
     "TOUR_PLAYOFF": "Playoff",

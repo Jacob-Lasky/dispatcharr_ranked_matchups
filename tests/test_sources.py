@@ -16,6 +16,7 @@ from dispatcharr_ranked_matchups.sources import (
     FaCupSource,
     InternationalFriendliesSource,
     KnockoutSoccerSource,
+    NcaafPlayoffSource,
     NcaafSource,
     NcaamSource,
     SoccerSource,
@@ -557,6 +558,425 @@ class TestNcaafSeasonYear:
             assert NcaafSource._current_season_year() == 2026
         finally:
             ncaaf_mod.datetime = original
+
+
+class _CfbdPostseasonFake:
+    """Answers the two questions NcaafPlayoffSource asks — the postseason
+    /games and the (shared) /rankings — and records every request so a test
+    can pin the quota shape (one seasonal ?year= question, nothing per week).
+    `fail` names the paths that answer like a dead feed."""
+
+    def __init__(self, games=None, rankings=None, fail=()):
+        self.games = games if games is not None else []
+        # Default [] : an answered poll with nothing in it (the preseason
+        # shape), so a test that only cares about /games keeps its rows
+        # unranked instead of failing on an unstubbed poll.
+        self.rankings = rankings if rankings is not None else []
+        self.fail = set(fail)
+        self.requests = []
+
+    def __call__(self, url, **kw):
+        path = url.split("collegefootballdata.com", 1)[-1]
+        self.requests.append((path, kw.get("params")))
+        if path in self.fail:
+            import requests
+            raise requests.ConnectionError("feed down")
+        return _FakeResp(self.games if path == "/games" else self.rankings)
+
+    def paths(self):
+        return [p for p, _ in self.requests]
+
+
+class _FakeResp:
+    headers = {}
+    status_code = 200
+
+    def __init__(self, payload):
+        self._p = payload
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return self._p
+
+
+class _QuotaResp:
+    """The one 429 _college_data reads as a used-up month."""
+    headers = {}
+    status_code = 429
+
+    def raise_for_status(self):
+        import requests
+        raise requests.HTTPError("429")
+
+    def json(self):
+        return {"message": "Monthly call quota exceeded."}
+
+
+class TestNcaafPlayoffSource:
+    """The College Football Playoff via CFBD's postseason feed (JAKE-2341).
+
+    Stage-only shape (the english_cup precedent): no bracket machinery, no
+    Monte Carlo, ranks attached from the SAME /rankings question NcaafSource
+    reads. The tests pin the round->stage mapping (both readers), the window
+    filter, the seed stamping, the quota shape (one seasonal question) and
+    the failure contract (#240/#283)."""
+
+    # Pinned clock: 2026-12-19 12:00 UTC, CFP week of the 2026 season.
+    NOW = datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc)
+
+    @staticmethod
+    def _game(start, home, away, round_=None, notes=None, seed_home=None,
+              seed_away=None, gid=401234567, **kw):
+        g = {
+            "id": gid,
+            "season": 2026,
+            "week": 0,
+            "startDate": start,
+            "neutralSite": True,
+            "homeTeam": home,
+            "awayTeam": away,
+            "homeClassification": "fbs",
+            "awayClassification": "fbs",
+            "venue": "Neutral Site",
+            "excitementIndex": None,
+        }
+        if round_ is not None or notes is not None or seed_home is not None:
+            g["playoff"] = {"round": round_, "roundName": round_}
+            if seed_home is not None:
+                g["playoff"]["homeSeed"] = seed_home
+            if seed_away is not None:
+                g["playoff"]["awaySeed"] = seed_away
+        if notes is not None:
+            g["notes"] = notes
+        g.update(kw)
+        return g
+
+    def _make(self, monkeypatch, fake, now=None):
+        """Pin the clock and the transport seam, then build the source.
+        monkeypatch restores the module's real `datetime` at teardown."""
+        from dispatcharr_ranked_matchups.sources import ncaaf as ncaaf_mod
+        stub_requests_get(monkeypatch, fake)
+
+        class FakeDt:
+            @staticmethod
+            def now(tz=None):
+                return now or TestNcaafPlayoffSource.NOW
+
+        monkeypatch.setattr(ncaaf_mod, "datetime", FakeDt)
+        return NcaafPlayoffSource(api_key="fake-key")
+
+    # ---------- identity ----------
+
+    def test_implements_interface(self):
+        assert issubclass(NcaafPlayoffSource, SportSource)
+
+    def test_constants(self):
+        src = NcaafPlayoffSource(api_key="fake")
+        # Reuses the regular season's prefix (the NCAAW / NFL playoff
+        # precedent): a CFP game IS a CFB game.
+        assert src.sport_prefix == "CFB"
+        assert src.sport_label == "College Football Playoff"
+
+    def test_stage_only_no_importance(self):
+        """The english_cup shape: the committee bracket decides these games,
+        not conference standings, and there is no simulated season to read."""
+        assert NcaafPlayoffSource(api_key="x").supports_importance is False
+
+    def test_rank_field_size_matches_the_regular_source(self):
+        # #198: the AP poll ranks the same FBS field both sources draw from.
+        assert NcaafPlayoffSource(api_key="x").rank_field_size == NcaafSource.rank_field_size == 138
+
+    def test_no_key_returns_empty(self):
+        assert NcaafPlayoffSource(api_key="").fetch_upcoming() == []
+
+    def test_default_poll(self):
+        assert NcaafPlayoffSource(api_key="x").poll_name == "AP Top 25"
+
+    def test_custom_poll(self):
+        assert NcaafPlayoffSource(api_key="x", poll_name="Coaches Poll").poll_name == "Coaches Poll"
+
+    # ---------- season year ----------
+
+    def test_season_year_pivots_at_month_8(self):
+        from dispatcharr_ranked_matchups.sources import ncaaf as ncaaf_mod
+
+        class FakeDt:
+            @staticmethod
+            def now(tz=None):
+                return datetime(2026, 9, 5, tzinfo=timezone.utc)
+
+        original = ncaaf_mod.datetime
+        ncaaf_mod.datetime = FakeDt
+        try:
+            assert NcaafPlayoffSource._current_season_year() == 2026
+        finally:
+            ncaaf_mod.datetime = original
+
+        class FakeDtJan:
+            @staticmethod
+            def now(tz=None):
+                return datetime(2027, 1, 10, tzinfo=timezone.utc)
+
+        ncaaf_mod.datetime = FakeDtJan
+        try:
+            # Jan 2027: the championship still belongs to the 2026 season.
+            assert NcaafPlayoffSource._current_season_year() == 2026
+        finally:
+            ncaaf_mod.datetime = original
+
+    # ---------- round -> stage ----------
+
+    def test_enum_round_maps_to_stages(self):
+        src = NcaafPlayoffSource(api_key="x")
+        assert src._stage_for({"playoff": {"round": "first_round"}}) == "CFP_FIRST_ROUND"
+        assert src._stage_for({"playoff": {"round": "quarterfinal"}}) == "QUARTER_FINALS"
+        assert src._stage_for({"playoff": {"round": "semifinal"}}) == "SEMI_FINALS"
+        assert src._stage_for({"playoff": {"round": "championship"}}) == "FINAL"
+
+    def test_enum_is_case_insensitive(self):
+        src = NcaafPlayoffSource(api_key="x")
+        assert src._stage_for({"playoff": {"round": "Championship"}}) == "FINAL"
+
+    def test_enum_wins_over_notes(self):
+        src = NcaafPlayoffSource(api_key="x")
+        game = {"playoff": {"round": "semifinal"},
+                "notes": "College Football Playoff First Round Game"}
+        assert src._stage_for(game) == "SEMI_FINALS"
+
+    def test_notes_fallback_reads_the_verified_row(self):
+        """The live Indiana @ BYU row carried the round in its notes when
+        this source was written; the fallback must read that exact shape."""
+        src = NcaafPlayoffSource(api_key="x")
+        assert src._stage_for({"notes": "College Football Playoff First Round Game"}) == "CFP_FIRST_ROUND"
+
+    def test_notes_fallback_rounds(self):
+        src = NcaafPlayoffSource(api_key="x")
+        assert src._stage_for({"notes": "College Football Playoff Championship Game"}) == "FINAL"
+        assert src._stage_for({"notes": "College Football Playoff Semifinal"}) == "SEMI_FINALS"
+        assert src._stage_for({"notes": "College Football Playoff Quarterfinal"}) == "QUARTER_FINALS"
+
+    def test_notes_deepest_round_first(self):
+        """A note naming two rounds scores the later one, never the earlier."""
+        src = NcaafPlayoffSource(api_key="x")
+        game = {"notes": "College Football Playoff Semifinal (see First Round results)"}
+        assert src._stage_for(game) == "SEMI_FINALS"
+
+    def test_notes_marker_is_case_insensitive(self):
+        src = NcaafPlayoffSource(api_key="x")
+        assert src._stage_for({"notes": "college football playoff first round game"}) == "CFP_FIRST_ROUND"
+        assert src._stage_for({"notes": "CFP Semifinal"}) == "SEMI_FINALS"
+
+    def test_unrecognised_round_is_none_not_guessed(self):
+        """CFBD files anything postseason-shaped here. A row whose round
+        cannot be identified has no stage band to score: dropped, never
+        guessed at (the english_cup unknown-slug shape)."""
+        src = NcaafPlayoffSource(api_key="x")
+        # A bowl CFBD files under the season type.
+        assert src._stage_for({"notes": "Holiday Bowl", "playoff": {"round": "bowl_game"}}) is None
+        # A CFP marker with no round word.
+        assert src._stage_for({"notes": "College Football Playoff"}) is None
+        # No marker, no enum.
+        assert src._stage_for({}) is None
+        assert src._stage_for({"playoff": None}) is None
+
+    # ---------- fetch_upcoming ----------
+
+    def test_one_seasonal_question_and_the_window(self, monkeypatch):
+        """Quota discipline (#337): ONE ?year=&seasonType=postseason question
+        covers the whole bracket whatever the lookahead, and the window
+        filter keeps only games from now to now+days_ahead."""
+        games = [
+            self._game("2026-12-20T01:00:00Z", "Indiana", "BYU", round_="first_round",
+                       seed_home=9, seed_away=8, gid=1),
+            self._game("2026-12-22T00:00:00Z", "Oregon", "Texas", round_="quarterfinal", gid=2),
+            self._game("2026-12-18T01:00:00Z", "Georgia", "Notre Dame", round_="first_round", gid=3),
+            self._game("2026-12-29T01:00:00Z", "Ohio State", "Miami", round_="quarterfinal", gid=4),
+        ]
+        fake = _CfbdPostseasonFake(games=games)
+        src = self._make(monkeypatch, fake)
+        rows = src.fetch_upcoming(days_ahead=7)
+        assert [r.home for r in rows] == ["Indiana", "Oregon"]
+        # One /games request for the whole season, never one per week or round.
+        assert fake.paths().count("/games") == 1
+        assert fake.requests[0][1] == {"year": 2026, "seasonType": "postseason"}
+
+    def test_long_lookahead_still_one_question(self, monkeypatch):
+        games = [self._game("2027-01-10T01:00:00Z", "Indiana", "BYU", round_="championship", gid=1)]
+        fake = _CfbdPostseasonFake(games=games)
+        src = self._make(monkeypatch, fake)
+        rows = src.fetch_upcoming(days_ahead=30)
+        assert len(rows) == 1
+        assert fake.paths().count("/games") == 1
+
+    def test_row_carries_stage_seeds_and_postseason_stamp(self, monkeypatch):
+        games = [self._game("2026-12-20T01:00:00Z", "Indiana", "BYU",
+                            round_="first_round", seed_home=9, seed_away=8,
+                            notes="College Football Playoff First Round Game", gid=42)]
+        fake = _CfbdPostseasonFake(games=games)
+        src = self._make(monkeypatch, fake)
+        rows = src.fetch_upcoming(days_ahead=7)
+        assert len(rows) == 1
+        row = rows[0]
+        assert row.sport_prefix == "CFB"
+        assert row.sport_label == "College Football Playoff"
+        assert row.home == "Indiana"
+        assert row.away == "BYU"
+        assert row.spread is None  # no postseason /lines: one seasonal question
+        extra = row.extra
+        assert extra["stage"] == "CFP_FIRST_ROUND"
+        assert extra["seed_home"] == 9
+        assert extra["seed_away"] == 8
+        assert extra["cfbd_id"] == 42  # first _MARKER_ID_KEYS id: the channel identity
+        assert extra["postseason"] is True  # #243: a failed fetch cannot demote these
+        assert extra["neutral"] is True
+        assert extra["season"] == 2026
+        assert "fd_competition_code" not in extra  # stage-only, no win-count bands
+
+    def test_unparseable_start_or_missing_team_is_dropped(self, monkeypatch):
+        games = [
+            self._game(None, "Indiana", "BYU", round_="first_round", gid=1),
+            self._game("2026-12-20T01:00:00Z", None, "BYU", round_="first_round", gid=2),
+        ]
+        fake = _CfbdPostseasonFake(games=games)
+        src = self._make(monkeypatch, fake)
+        assert src.fetch_upcoming(days_ahead=7) == []
+
+    def test_unknown_round_skipped_with_one_log_line(self, monkeypatch, caplog):
+        import logging
+        games = [
+            self._game("2026-12-20T01:00:00Z", "Indiana", "BYU", round_="first_round", gid=1),
+            self._game("2026-12-20T18:00:00Z", "Holiday", "Bowl", notes="Holiday Bowl", gid=2),
+            self._game("2026-12-21T18:00:00Z", "Sun", "Belt", notes="Some Other Bowl", gid=3),
+        ]
+        fake = _CfbdPostseasonFake(games=games)
+        src = self._make(monkeypatch, fake)
+        with caplog.at_level(logging.INFO):
+            rows = src.fetch_upcoming(days_ahead=7)
+        assert [r.home for r in rows] == ["Indiana"]
+        skips = [r.getMessage() for r in caplog.records if "skipped" in r.getMessage()]
+        assert len(skips) == 1, "one log line per fetch, not per game"
+        assert "2" in skips[0]
+
+    def test_no_rows_means_the_poll_is_never_asked(self, monkeypatch):
+        """attach_poll_ranks asks only when there is a game to rank: a
+        offseason postseason feed must not report a poll outage."""
+        fake = _CfbdPostseasonFake(games=[
+            self._game("2027-01-20T01:00:00Z", "Indiana", "BYU", round_="first_round", gid=1),
+        ])
+        src = self._make(monkeypatch, fake)
+        assert src.fetch_upcoming(days_ahead=7) == []
+        assert "/rankings" not in fake.paths()
+
+    def test_instance_cache_one_question_per_refresh(self, monkeypatch):
+        games = [self._game("2026-12-20T01:00:00Z", "Indiana", "BYU", round_="first_round", gid=1)]
+        fake = _CfbdPostseasonFake(games=games)
+        src = self._make(monkeypatch, fake)
+        src.fetch_upcoming(days_ahead=7)
+        src.fetch_upcoming(days_ahead=7)
+        assert fake.paths().count("/games") == 1
+
+    def test_season_read_once_per_source(self, monkeypatch):
+        """The postseason read and the poll it ranks against must name the
+        same season: _current_season_year() is read ONCE per source."""
+        calls = []
+        games = [self._game("2026-12-20T01:00:00Z", "Indiana", "BYU", round_="first_round", gid=1)]
+        fake = _CfbdPostseasonFake(games=games, rankings=[{
+            "week": 16,
+            "polls": [{"poll": "AP Top 25", "ranks": [
+                {"school": "Indiana", "rank": 9}, {"school": "BYU", "rank": 8},
+            ]}],
+        }])
+        src = self._make(monkeypatch, fake)
+        original = src._current_season_year
+        monkeypatch.setattr(src, "_current_season_year",
+                            lambda: calls.append(1) or original(), raising=False)
+        src.fetch_upcoming(days_ahead=7)
+        src.fetch_upcoming(days_ahead=7)
+        assert len(calls) == 1
+
+    # ---------- ranks ----------
+
+    def test_poll_ranks_attach(self, monkeypatch):
+        games = [self._game("2026-12-20T01:00:00Z", "Indiana", "BYU",
+                            round_="first_round", seed_home=9, seed_away=8, gid=1)]
+        rankings = [{
+            "week": 16,
+            "polls": [{"poll": "AP Top 25", "ranks": [
+                {"school": "Indiana", "rank": 9}, {"school": "BYU", "rank": 8},
+                {"school": "Oregon", "rank": 3},
+            ]}],
+        }]
+        fake = _CfbdPostseasonFake(games=games, rankings=rankings)
+        src = self._make(monkeypatch, fake)
+        rows = src.fetch_upcoming(days_ahead=7)
+        assert rows[0].rank_home == 9
+        assert rows[0].rank_away == 8
+        # The SAME question NcaafSource reads: same path, same parameters,
+        # so the shared on-disk cache answers it for free (#337).
+        assert ("/rankings", {"year": 2026}) in fake.requests
+
+    def test_poll_not_published_leaves_rows_unranked(self, monkeypatch, caplog):
+        """An answered poll with nothing in it (preseason shape) is not an
+        outage: the season's biggest games go out unranked rather than being
+        dropped for a feed gap (the NCAAW no-polls-yet precedent)."""
+        import logging
+        games = [self._game("2026-12-20T01:00:00Z", "Indiana", "BYU", round_="first_round", gid=1)]
+        fake = _CfbdPostseasonFake(games=games, rankings=[])
+        src = self._make(monkeypatch, fake)
+        with caplog.at_level(logging.INFO):
+            rows = src.fetch_upcoming(days_ahead=7)
+        assert len(rows) == 1
+        assert rows[0].rank_home is None
+        assert rows[0].rank_away is None
+        assert any("unranked" in r.getMessage() for r in caplog.records)
+
+    def test_failed_poll_raises_and_holds_the_label(self, monkeypatch):
+        """#283/#240: a failed poll RAISES (the refresh holds the label
+        rather than publish unranked); it never answers {}."""
+        from dispatcharr_ranked_matchups.sources.base import RankingsUnavailable
+        games = [self._game("2026-12-20T01:00:00Z", "Indiana", "BYU", round_="first_round", gid=1)]
+        fake = _CfbdPostseasonFake(games=games, fail={"/rankings"})
+        src = self._make(monkeypatch, fake)
+        with pytest.raises(RankingsUnavailable):
+            src.fetch_upcoming(days_ahead=7)
+
+    def test_unreadable_poll_raises(self, monkeypatch):
+        from dispatcharr_ranked_matchups.sources.base import RankingsUnavailable
+        games = [self._game("2026-12-20T01:00:00Z", "Indiana", "BYU", round_="first_round", gid=1)]
+        fake = _CfbdPostseasonFake(games=games, rankings={"error": "nope"})
+        src = self._make(monkeypatch, fake)
+        with pytest.raises(RankingsUnavailable):
+            src.fetch_upcoming(days_ahead=7)
+
+    # ---------- failure contract ----------
+
+    def test_postseason_failure_raises_season_unavailable(self, monkeypatch):
+        """A failed whole-source read is an outage the refresh holds the
+        label for (#240), never [] (#289: [] would read as "no games")."""
+        from dispatcharr_ranked_matchups.sources.base import SeasonUnavailable
+        fake = _CfbdPostseasonFake(fail={"/games"})
+        src = self._make(monkeypatch, fake)
+        with pytest.raises(SeasonUnavailable):
+            src.fetch_upcoming(days_ahead=7)
+
+    def test_quota_hold_keeps_its_type(self, monkeypatch):
+        """A used-up month raises the QUOTA type through ranking and season
+        fallbacks (#240's DEGRADED line), never a plain failure."""
+        from dispatcharr_ranked_matchups.sources._college_data import CollegeQuotaUnavailable
+        games = [self._game("2026-12-20T01:00:00Z", "Indiana", "BYU", round_="first_round", gid=1)]
+
+        class QuotaFake(_CfbdPostseasonFake):
+            def __call__(self, url, **kw):
+                path = url.split("collegefootballdata.com", 1)[-1]
+                self.requests.append((path, kw.get("params")))
+                return _QuotaResp()
+
+        fake = QuotaFake(games=games)
+        src = self._make(monkeypatch, fake)
+        with pytest.raises(CollegeQuotaUnavailable):
+            src.fetch_upcoming(days_ahead=7)
 
 
 class TestNcaamConstants:

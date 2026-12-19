@@ -127,12 +127,19 @@ class TestPre208SettingsKeepTheirBehaviour:
 
     def test_ncaaf_divisions_still_default_to_fbs(self, plugin, cfbd_key, path):
         sources = plugin._build_sources(PATHS[path]({"enable_ncaaf": True}))
-        assert [(type(s).__name__, s.divisions) for s in sources] == [("NcaafSource", "fbs")]
+        # JAKE-2341: NCAAF builds TWO sources — the regular-season one and
+        # the College Football Playoff one — and only the regular one has a
+        # divisions setting.
+        assert [type(s).__name__ for s in sources] == [
+            "NcaafSource", "NcaafPlayoffSource"]
+        assert sources[0].divisions == "fbs"
 
     def test_ncaaf_saved_divisions_still_forwarded(self, plugin, cfbd_key, path):
         stored = {"enable_ncaaf": True, "ncaaf_divisions": "fbs_fcs"}
         sources = plugin._build_sources(PATHS[path](stored))
-        assert [s.divisions for s in sources] == ["fbs_fcs"]
+        assert [type(s).__name__ for s in sources] == [
+            "NcaafSource", "NcaafPlayoffSource"]
+        assert sources[0].divisions == "fbs_fcs"
 
     def test_ncaaf_divisions_without_the_toggle_stays_off(self, plugin, cfbd_key, path):
         """A saved divisions choice never switched NCAAF on by itself."""
@@ -176,7 +183,12 @@ class TestPairSelects:
     def test_ncaaf_select(self, plugin, cfbd_key):
         assert plugin._build_sources(_loader_merge({"ncaaf": "off"})) == []
         sources = plugin._build_sources(_loader_merge({"ncaaf": "fbs_fcs"}))
-        assert [(type(s).__name__, s.divisions) for s in sources] == [("NcaafSource", "fbs_fcs")]
+        # JAKE-2341: the select builds the regular-season source AND the
+        # College Football Playoff source; the divisions value reaches the
+        # regular one.
+        assert [type(s).__name__ for s in sources] == [
+            "NcaafSource", "NcaafPlayoffSource"]
+        assert sources[0].divisions == "fbs_fcs"
 
     def test_ncaa_basketball_select_routes_each_gender(self, plugin, cfbd_key, monkeypatch):
         # Women's builds its regular-season source and seeds the playoff source

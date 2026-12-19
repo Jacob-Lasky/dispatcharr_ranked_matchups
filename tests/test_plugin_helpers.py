@@ -1148,7 +1148,9 @@ class TestBuildSourcesToggles:
         monkeypatch.setattr(plugin, "CFBD_KEY_PATH", str(keyfile))
         sources = plugin._build_sources({"enable_ncaaf": True, "enable_ncaam": True})
         prefixes = sorted(s.sport_prefix for s in sources)
-        assert prefixes == ["CBB", "CFB"]
+        # JAKE-2341: NCAAF builds TWO sources (regular + College Football
+        # Playoff) sharing the one CFBD prefix; NCAAM stays one.
+        assert prefixes == ["CBB", "CFB", "CFB"]
 
     def test_all_off_by_default(self, plugin):
         # Public-release defaults: nothing enabled until the user opts in.
@@ -1163,7 +1165,9 @@ class TestBuildSourcesToggles:
         keyfile.write_text("fake-key")
         monkeypatch.setattr(plugin, "CFBD_KEY_PATH", str(keyfile))
         sources = plugin._build_sources({"enable_ncaaf": True})
-        assert [s.sport_prefix for s in sources] == ["CFB"]
+        # JAKE-2341: regular season + College Football Playoff, both CFB;
+        # only the regular one takes divisions.
+        assert [s.sport_prefix for s in sources] == ["CFB", "CFB"]
         assert sources[0].divisions == "fbs"
 
     def test_ncaaf_divisions_setting_is_forwarded(self, plugin, tmp_path, monkeypatch):

@@ -337,6 +337,7 @@ def test_a_month_of_refreshes_fits_the_pool(college, monkeypatch):
     clock = {"now": NOW}
     monkeypatch.setattr(college, "_now", lambda: clock["now"])
     monkeypatch.setattr(ncaaf.NcaafSource, "_current_season_year", staticmethod(lambda: 2026))
+    monkeypatch.setattr(ncaaf.NcaafPlayoffSource, "_current_season_year", staticmethod(lambda: 2026))
     monkeypatch.setattr(ncaam.NcaamSource, "_current_season_year", staticmethod(lambda: 2027))
 
     class _Clock(datetime):   # the windows (NCAAM's via _espn, NCAAF's own) move with the clock
@@ -348,15 +349,21 @@ def test_a_month_of_refreshes_fits_the_pool(college, monkeypatch):
     monkeypatch.setattr(ncaaf, "datetime", _Clock)
     for step in range(31 * 12):
         clock["now"] = NOW + timedelta(hours=2 * step)
-        for src in (ncaaf.NcaafSource(api_key=KEY), ncaam.NcaamSource(api_key=KEY)):
+        for src in (ncaaf.NcaafSource(api_key=KEY),
+                    ncaaf.NcaafPlayoffSource(api_key=KEY),
+                    ncaam.NcaamSource(api_key=KEY)):
             try:
                 src.fetch_upcoming(days_ahead=90)
             except Exception:
                 pass
-            src._fetch_games_cached()
+            # The playoff source has no regular-season walk to seed strengths
+            # from (stage-only, no simulation); the two regular sources do.
+            fetch_games = getattr(src, "_fetch_games_cached", None)
+            if fetch_games is not None:
+                fetch_games()
     by_path = collections.Counter(u.split(".com")[0][-8:] + u.split(".com")[1] for u in calls)
     print("calls in 31 days:", len(calls), dict(by_path))
-    assert 250 <= len(calls) <= 350, (len(calls), by_path)   # all nine questions, 281 measured at 24 h (#363)
+    assert 250 <= len(calls) <= 350, (len(calls), by_path)   # all ten questions, ~312 measured at 24 h (#363, JAKE-2341)
 
 
 def test_no_other_module_calls_the_college_apis_directly():

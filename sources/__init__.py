@@ -31,7 +31,7 @@ from .ncaa_softball import (
 )
 from .ncaa_soccer import NcaaSoccerSource
 from .ncaa_soccer_cup import NcaaSoccerCupSource
-from .ncaaf import NcaafSource
+from .ncaaf import NcaafPlayoffSource, NcaafSource
 from .ncaam import NcaamSource
 from .nhl import NhlPlayoffSource, NhlRegularSource
 from .soccer import (
@@ -57,7 +57,7 @@ __all__ = [
     "NcaaBaseballRegularSource", "NcaaBaseballPlayoffSource", "NcaaBaseballPlayoffBracketSource",
     "NcaaSoftballRegularSource", "NcaaSoftballPlayoffSource", "NcaaSoftballPlayoffBracketSource",
     "NcaaSoccerSource", "NcaaSoccerCupSource",
-    "NcaafSource", "NcaamSource",
+    "NcaafSource", "NcaafPlayoffSource", "NcaamSource",
     "NhlRegularSource", "NhlPlayoffSource",
     "NflRegularSource", "NflPlayoffSource",
     "SoccerSource", "KnockoutSoccerSource", "GroupStageSoccerSource", "SOCCER_COMPETITIONS",

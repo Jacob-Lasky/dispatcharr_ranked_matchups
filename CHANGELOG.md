@@ -1,5 +1,24 @@
 # Changelog
 
+## 2.1.7
+
+- College Football Playoff games now reach the Top Matchups slate
+  (JAKE-2341). CFBD files every postseason game under `seasonType=postseason`,
+  which `NcaafSource` never asks for, so the whole CFP — first round through
+  the national championship — was invisible: the slate carried zero college
+  football games in CFP week (verified live 2026-12-18, Indiana @ BYU in
+  CFBD's postseason feed). A new `NcaafPlayoffSource` rides the same CFBD key
+  and the same `ncaaf` toggle and asks ONE seasonal question per year
+  (`/games?seasonType=postseason`), stage-scored like the English cups:
+  championship, semifinal, quarterfinal and first-round games each carry their
+  round's tournament-stage score, AP poll ranks attach from the same cached
+  `/rankings` read the regular source uses, and seeds ride along in the row.
+  No Monte Carlo: a CFP game's stakes are its bracket round, not the
+  win-count season the regular source simulates, so CFP rows stay out of that
+  population. Budget: one more seasonal question a refresh (the college
+  data's month measures ~312 calls, was ~281); a failed postseason read holds
+  the label's previous games like every other whole-source outage.
+
 ## 2.1.6
 
 - With matchup logos enabled, a non-dry-run apply now deletes the matchup logo

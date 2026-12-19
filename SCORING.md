@@ -100,7 +100,7 @@ standings table for a league source, or 25 for a poll source. `field` is
 
 | Source | Poll | Field |
 |---|---|---|
-| NCAA Football | AP Top 25 | 138 (FBS, 2026) |
+| NCAA Football | AP Top 25 | 138 (FBS, 2026; regular season and College Football Playoff) |
 | NCAA Men's Basketball | AP Top 25 | 365 |
 | NCAA Women's Basketball | AP Top 25 | 362 (regular season and tournament) |
 | NCAA Baseball | D1Baseball Top 25 | 304 |

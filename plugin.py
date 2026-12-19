@@ -3594,7 +3594,7 @@ def _build_sources(settings: Dict[str, Any]):
         NcaaBaseballRegularSource, NcaaBaseballPlayoffSource, NcaaBaseballPlayoffBracketSource,
         NcaaSoftballRegularSource, NcaaSoftballPlayoffSource, NcaaSoftballPlayoffBracketSource,
         NcaaSoccerSource, NcaaSoccerCupSource,
-        NcaafSource, NcaamSource,
+        NcaafSource, NcaafPlayoffSource, NcaamSource,
         NflPlayoffSource, NflRegularSource,
         NhlPlayoffSource, NhlRegularSource, SoccerSource,
         F1Source, NascarSource, GolfSource, UfcSource,
@@ -3621,6 +3621,10 @@ def _build_sources(settings: Dict[str, Any]):
             api_key=cfbd_key,
             divisions=merged_settings.ncaaf_divisions(settings),
         ))
+        # The College Football Playoff rides the SAME key and toggle: one
+        # extra seasonal question (?seasonType=postseason), stage-only, no
+        # Monte Carlo. See sources/ncaaf.py's module tail.
+        sources.append(NcaafPlayoffSource(api_key=cfbd_key))
     # NCAAM uses the same CFBD/CBB-Data Bearer token as NCAAF.
     if league_enabled(settings, "enable_ncaam") and cfbd_key:
         sources.append(NcaamSource(api_key=cfbd_key))
@@ -11970,7 +11974,7 @@ class Plugin:
     # it defines __version__ (so this attr can't source it without a circular
     # import). tests/test_version_consistency.py enforces the three-way match;
     # if you bump one, bump all three or that test fails.
-    version = "2.1.6"
+    version = "2.1.7"
 
     def __init__(self):
         # v3 owns the one persistent service. Every web worker still installs
