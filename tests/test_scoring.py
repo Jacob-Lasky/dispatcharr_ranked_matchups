@@ -440,7 +440,7 @@ class TestPollSourcesDeclareTheirField:
 
     @staticmethod
     def _poll_sources():
-        from dispatcharr_ranked_matchups.sources.ncaaf import NcaafSource
+        from dispatcharr_ranked_matchups.sources.ncaaf import NcaafPlayoffSource, NcaafSource
         from dispatcharr_ranked_matchups.sources.ncaam import NcaamSource
         from dispatcharr_ranked_matchups.sources.ncaaw_basketball import (
             NcaawBasketballPlayoffSource, NcaawBasketballRegularSource,
@@ -450,6 +450,7 @@ class TestPollSourcesDeclareTheirField:
         from dispatcharr_ranked_matchups.sources.ncaa_soccer import NcaaSoccerSource
         return {
             "NcaafSource": NcaafSource(api_key="x"),
+            "NcaafPlayoffSource": NcaafPlayoffSource(api_key="x"),
             "NcaamSource": NcaamSource(api_key="x"),
             "NcaawBasketballRegularSource": NcaawBasketballRegularSource(),
             "NcaawBasketballPlayoffSource": NcaawBasketballPlayoffSource(),
@@ -521,6 +522,7 @@ class TestPollSourcesDeclareTheirField:
         got = {name: src.rank_field_size for name, src in self._poll_sources().items()}
         assert got == {
             "NcaafSource": 138,
+            "NcaafPlayoffSource": 138,   # the same FBS field, the CFP's teams come from it
             "NcaamSource": 365,
             "NcaawBasketballRegularSource": 362,
             "NcaawBasketballPlayoffSource": 362,

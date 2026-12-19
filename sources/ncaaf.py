@@ -2,11 +2,13 @@
 
 Free tier: 1,000 calls a MONTH, shared with CollegeBasketballData through the
 one key; every request goes through `_college_data`, which keeps answers on
-disk and owns that budget (#337). Three questions per refresh, whatever the
-lookahead:
+disk and owns that budget (#337). Four questions for the league per refresh,
+whatever the lookahead:
   1) /rankings: current AP Top-25 (nested polls→ranks shape)
   2) /games  : the whole regular season (param: ?year=)
   3) /lines  : the whole regular season's betting lines (no ?week=)
+  4) /games  : the whole postseason, i.e. the College Football Playoff
+     (param: ?year=&seasonType=postseason; `NcaafPlayoffSource` below)
 
 Offseason (Feb-Aug) /games returns no upcoming results; fetch_upcoming
 returns []. CFBD identifies a season by its START year (?year=2024 means
@@ -29,12 +31,14 @@ the entire refresh.
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from ._college_data import CollegeQuotaUnavailable, POLL_STANDS_IN, get_answer, get_json, line_objects, require_rows
-from .base import GameRow, RankingsUnavailable, SeasonUnavailable, warn_quota
+from .base import GameRow, RankingsUnavailable, SeasonUnavailable, attach_poll_ranks, warn_quota
 from .points_based import PointsBasedSportSource
+from .base import SportSource
 from .._util import parse_iso_utc
 
 logger = logging.getLogger("plugins.dispatcharr_ranked_matchups.ncaaf")
@@ -60,6 +64,57 @@ DIVISION_SETS: Dict[str, frozenset] = {
     "fbs_fcs": frozenset({"fbs", "fcs"}),
 }
 DEFAULT_DIVISIONS = "fbs"
+
+
+def _ap_poll_ranks(data: Any, poll_name: str, year: Optional[int] = None) -> Optional[Dict[str, int]]:
+    """{team: rank} from a /rankings answer, or None for no poll yet. RAISES
+    `RankingsUnavailable` for an answer it cannot read. Logs the None cases
+    only when `year` is given (the read, not the cache's check).
+
+    Module-level because BOTH NCAAF sources read the same question through
+    it — the regular season's and the College Football Playoff's — and one
+    poll shape means one failure contract. `NcaafSource._poll_from` is its
+    instance-method face (the `check=` its `get_json` passes)."""
+    # /rankings is a list of weekly snapshots, each with a `polls` list,
+    # `[]` before the first poll; anything else (an error object, null) is
+    # a failure, not a preseason.
+    if not isinstance(data, list) or (data and not (
+            isinstance(data[-1], dict) and isinstance(data[-1].get("polls"), list))):
+        raise RankingsUnavailable(f"/rankings answered {str(data)[:80]!r}, not a list of snapshots")
+    if not data:
+        if year is not None:
+            logger.info(
+                "[ncaaf] no %s snapshot published for %d yet (preseason); "
+                "skipping", poll_name, year,
+            )
+        return None
+    latest = data[-1]
+    if not all(isinstance(p, dict) for p in latest["polls"]):
+        raise RankingsUnavailable("/rankings: a listed poll is not an object")
+    for p in latest["polls"]:
+        if p.get("poll") == poll_name:
+            ranks = p.get("ranks")
+            if not isinstance(ranks, list):
+                raise RankingsUnavailable(f"/rankings: {poll_name} has no ranks list")
+            out: Dict[str, int] = {}
+            for r in ranks:
+                try:
+                    if isinstance(r, dict) and r.get("school"):
+                        out[r["school"]] = int(r["rank"])
+                except (KeyError, TypeError, ValueError):
+                    continue   # a row without a usable rank ("NR", null)
+            if ranks and not out:
+                # Rows listed, none readable: a changed row shape, not an
+                # empty poll.
+                raise RankingsUnavailable(f"/rankings: {poll_name} has no readable rank")
+            return out
+    if year is not None:
+        logger.info(
+            "[ncaaf] poll %r absent from the latest snapshot (polls present: "
+            "%s); skipping", poll_name,
+            ", ".join(str(p.get("poll")) for p in latest["polls"]) or "none",
+        )
+    return None
 
 
 class NcaafSource(PointsBasedSportSource):
@@ -258,49 +313,9 @@ class NcaafSource(PointsBasedSportSource):
         return self._poll_from(data, year=year)
 
     def _poll_from(self, data: Any, year: Optional[int] = None) -> Optional[Dict[str, int]]:
-        """{team: rank} from a /rankings answer, or None for no poll yet. RAISES
-        `RankingsUnavailable` for an answer it cannot read. Logs the None cases
-        only when `year` is given (the read, not the cache's check)."""
-        # /rankings is a list of weekly snapshots, each with a `polls` list,
-        # `[]` before the first poll; anything else (an error object, null) is
-        # a failure, not a preseason.
-        if not isinstance(data, list) or (data and not (
-                isinstance(data[-1], dict) and isinstance(data[-1].get("polls"), list))):
-            raise RankingsUnavailable(f"/rankings answered {str(data)[:80]!r}, not a list of snapshots")
-        if not data:
-            if year is not None:
-                logger.info(
-                    "[ncaaf] no %s snapshot published for %d yet (preseason); "
-                    "skipping", self.poll_name, year,
-                )
-            return None
-        latest = data[-1]
-        if not all(isinstance(p, dict) for p in latest["polls"]):
-            raise RankingsUnavailable("/rankings: a listed poll is not an object")
-        for p in latest["polls"]:
-            if p.get("poll") == self.poll_name:
-                ranks = p.get("ranks")
-                if not isinstance(ranks, list):
-                    raise RankingsUnavailable(f"/rankings: {self.poll_name} has no ranks list")
-                out: Dict[str, int] = {}
-                for r in ranks:
-                    try:
-                        if isinstance(r, dict) and r.get("school"):
-                            out[r["school"]] = int(r["rank"])
-                    except (KeyError, TypeError, ValueError):
-                        continue   # a row without a usable rank ("NR", null)
-                if ranks and not out:
-                    # Rows listed, none readable: a changed row shape, not an
-                    # empty poll.
-                    raise RankingsUnavailable(f"/rankings: {self.poll_name} has no readable rank")
-                return out
-        if year is not None:
-            logger.info(
-                "[ncaaf] poll %r absent from the latest snapshot (polls present: "
-                "%s); skipping", self.poll_name,
-                ", ".join(str(p.get("poll")) for p in latest["polls"]) or "none",
-            )
-        return None
+        """{team: rank} from a /rankings answer, or None for no poll yet. The
+        one parser both NCAAF sources read through: `_ap_poll_ranks`."""
+        return _ap_poll_ranks(data, self.poll_name, year=year)
 
     def _season_store_id(self) -> Optional[str]:
         """The season AND the division selection: the stored population is
@@ -550,3 +565,301 @@ class NcaafSource(PointsBasedSportSource):
                           "away_classification": g.get("awayClassification")},
             })
         return out
+
+
+# ---------------------------------------------------------------------------
+# College Football Playoff: the postseason half of the NCAAF league
+# ---------------------------------------------------------------------------
+
+# CFBD files CFP games under ?seasonType=postseason (verified live
+# 2026-12-18: the CFP first round's Indiana @ BYU sits in the postseason
+# feed with "College Football Playoff First Round Game" in `notes`), while
+# NcaafSource's ?seasonType=regular never sees them — the Top Matchups slate
+# carried zero CFB games through CFP week (JAKE-2341). This source is that
+# missing half: the same CFBD key and the same enable_ncaaf toggle as
+# NcaafSource, ONE extra seasonal question (#337: one cached postseason
+# /games per day, never a per-week or per-round poll).
+#
+# STAGE-ONLY, following sources/english_cup.py's shape rather than a bracket
+# simulator, for the reasons the issue names: scoring keys off the bracket
+# ROUND and the SEEDS, not conference standings, and the win-count context
+# LEAGUE_CONTEXTS["CFB"] carries would threshold playoff teams against
+# regular-season win bands they have already banked. So
+# `supports_importance` stays at the base default (False): the round's stage
+# band in scoring.py is the importance signal, and the seeds ride in `extra`
+# as context for naming and prose (naming.py has no seed token yet, so
+# nothing reads them today — that is a naming follow-up, not a blocker).
+#
+# The rows must NOT enter NcaafSource._fetch_raw_season either: that payload
+# is the win-count season population, and "the emitted universe and the
+# simulated universe must be the same set" holds per source, not across the
+# league. A playoff win is not a regular-season win, and this source
+# simulates nothing, so its emitted set is its whole universe.
+
+# The 12-team CFP's first round (four games, seeds 5-12 hosting 9-12) gets
+# its own stage key: scoring.py's ROUND_OF_16 label ("Round of 16") is
+# factually wrong for it. Its score (1.5, the ROUND_OF_16 band) lives in
+# scoring.py's stage map; the display label in _TOURNAMENT_STAGE_LABELS.
+STAGE_CFP_FIRST_ROUND = "CFP_FIRST_ROUND"
+
+# CFBD's PlayoffRound wire values (cfbd.models.playoff_round.PlayoffRound)
+# -> tournament_stage. The CFP's last three rounds reuse the shared knockout
+# stages scoring.py already scores — the same move english_cup.py makes with
+# QUARTER_FINALS / SEMI_FINALS / FINAL for the cups' shared rounds.
+_CFP_ROUND_STAGES: Dict[str, str] = {
+    "first_round": STAGE_CFP_FIRST_ROUND,
+    "quarterfinal": "QUARTER_FINALS",
+    "semifinal": "SEMI_FINALS",
+    "championship": "FINAL",
+}
+
+# The notes-text fallback for rows whose `playoff.round` is not populated:
+# CFBD's CFP notes read "College Football Playoff <round> Game" (the verified
+# Indiana @ BYU row). Gated on the competition name so a bowl or other
+# postseason row that merely mentions a round in its notes is never read as
+# a CFP game; deepest round first so a note naming two rounds scores the
+# later one. A row neither source recognises is dropped, never guessed at.
+_CFP_NOTES_MARKER = re.compile(r"\bcollege football playoff\b|\bCFP\b", re.IGNORECASE)
+_CFP_NOTES_STAGES: Tuple[Tuple[str, str], ...] = (
+    ("championship", "FINAL"),
+    ("title", "FINAL"),
+    ("semifinal", "SEMI_FINALS"),
+    ("quarterfinal", "QUARTER_FINALS"),
+    ("first round", STAGE_CFP_FIRST_ROUND),
+)
+
+
+class NcaafPlayoffSource(SportSource):
+    """The College Football Playoff via CFBD's postseason feed.
+
+    Eleven games a season (12-team bracket: four first-round, four
+    quarterfinal, two semifinal, one championship), December of the season's
+    START year through the January after it — one ?year= covers the whole
+    bracket. Everything CFP-shaped that is NOT a recognisable CFP round (a
+    bowl CFBD files here, a reshaped note) is skipped with one log line, the
+    english_cup unknown-slug shape.
+
+    Ranks: the AP Top 25 is attached through the SAME /rankings question
+    NcaafSource reads (the shared cache key makes it free), because this is
+    the source that emits the season's biggest games and a ranked team's
+    CFP tie without its rank would score no rank signal at all (the W171
+    lesson, on the NCAAW tournament source). A failed poll RAISES
+    (#283/#240: the label is held, never published unranked); a poll not
+    published yet leaves the rows unranked rather than dropping the season's
+    biggest games for a feed gap (the NCAAW `{}`-from-no-polls precedent).
+    """
+
+    # The AP Top 25 ranks the same FBS field the regular source's does
+    # (#198); NcaafSource measures it at 138 programmes for 2026.
+    rank_field_size = NcaafSource.rank_field_size
+
+    @property
+    def sport_prefix(self) -> str:
+        # Reuses the regular season's prefix, as the NCAAW and NFL playoff
+        # sources reuse theirs: logos, the matcher's prefix->sport map and
+        # rivalries are keyed on it, and a CFP game IS a CFB game.
+        return "CFB"
+
+    @property
+    def sport_label(self) -> str:
+        # Follows the "NFL Playoffs" / "NCAA Women's Tournament" convention:
+        # the competition's name, distinct from the regular season's label so
+        # the guide can tell the two apart.
+        return "College Football Playoff"
+
+    def __init__(self, api_key: str, poll_name: str = "AP Top 25"):
+        super().__init__()
+        self.api_key = api_key
+        self.poll_name = poll_name
+        # One cached postseason answer per source instance (one refresh);
+        # the on-disk cache in _college_data spans refreshes.
+        self._postseason_cache: Optional[List[Dict[str, Any]]] = None
+        self._season_memo: Optional[int] = None
+
+    @staticmethod
+    def _current_season_year() -> int:
+        # The same CFBD START-year rule NcaafSource uses: the postseason
+        # belongs to the season it follows, so the January championship is
+        # still ?year=<the year the season started>.
+        now = datetime.now(timezone.utc)
+        return now.year if now.month >= 8 else now.year - 1
+
+    def _season(self) -> int:
+        """`_current_season_year()`, read ONCE per source, for the same
+        reason NcaafSource._season does: the postseason read and the poll it
+        ranks against must name the same season."""
+        if getattr(self, "_season_memo", None) is None:
+            self._season_memo = self._current_season_year()
+        return self._season_memo
+
+    def fetch_upcoming(self, days_ahead: int = 7) -> List[GameRow]:
+        if not self.api_key:
+            logger.warning("[ncaaf] no CFBD API key configured; returning []")
+            return []
+
+        season_year = self._season()
+        games = self._fetch_postseason(season_year)
+
+        now = datetime.now(timezone.utc)
+        cutoff = now + timedelta(days=days_ahead)
+        rows: List[GameRow] = []
+        unknown: List[str] = []
+        for g in games:
+            start = parse_iso_utc(g.get("startDate"))
+            if start is None:
+                continue
+            if not (now <= start <= cutoff):
+                continue
+            home = g.get("homeTeam") or g.get("home_team")
+            away = g.get("awayTeam") or g.get("away_team")
+            if not home or not away:
+                continue
+            stage = self._stage_for(g)
+            if stage is None:
+                # CFBD files anything postseason-shaped under this season
+                # type. A game whose round cannot be identified has no stage
+                # band to score and would land in the guide unlabelled;
+                # english_cup drops the same shape. Collected for ONE log
+                # line per fetch, not per game.
+                unknown.append(str(g.get("notes") or g.get("id"))[:60])
+                continue
+            playoff = g.get("playoff") if isinstance(g.get("playoff"), dict) else {}
+            rows.append(GameRow(
+                sport_prefix=self.sport_prefix,
+                sport_label=self.sport_label,
+                home=home,
+                away=away,
+                # Attached below, and only when there is a game to rank
+                # (base.attach_poll_ranks): asking the poll for nothing would
+                # report an outage on a feed the offseason never reaches.
+                rank_home=None,
+                rank_away=None,
+                start_time=start,
+                venue=g.get("venue"),
+                # No spread: the postseason /lines would be a SECOND seasonal
+                # question against the same monthly budget (#337), and a CFP
+                # row is scored on its round band and the rank gap anyway.
+                spread=None,
+                extra={
+                    # FIRST in _MARKER_ID_KEYS, so the recording pipeline's
+                    # cfbd_id target() resolves it like the regular season's;
+                    # NOT a `<something>_game_id` key, so the match-identity
+                    # contract does not bind (this source never reaches the
+                    # simulator — the english_cup exemption's reasoning).
+                    "cfbd_id": g.get("id"),
+                    "week": g.get("week"),
+                    # The importance signal: scoring.py's stage map bands it
+                    # (FINAL 5.0 down to CFP_FIRST_ROUND 1.5).
+                    "stage": stage,
+                    "round_name": playoff.get("roundName"),
+                    # The committee's bracket seeds — the CFP's own ordering,
+                    # context for naming and prose. Scoring keys off the
+                    # stage band, not these (naming.py has no seed token yet).
+                    "seed_home": playoff.get("homeSeed"),
+                    "seed_away": playoff.get("awaySeed"),
+                    "season": g.get("season"),
+                    "neutral": g.get("neutralSite", False),
+                    "excitement_index": g.get("excitementIndex"),
+                    # Playoff-only source (#243): the plugin counts whatever
+                    # its stage, so a failed bracket fetch cannot demote the
+                    # season's biggest games out of postseason rescues.
+                    "postseason": True,
+                    # NO fd_competition_code: the win-count context would
+                    # threshold these teams against regular-season bands
+                    # they have already banked. Stage-only is the point.
+                },
+            ))
+        if unknown:
+            logger.info(
+                "[ncaaf] postseason: skipped %d game(s) whose round is not a "
+                "recognised CFP round (ids/notes: %s)", len(unknown), unknown,
+            )
+        if not rows:
+            return rows
+        # A failed poll raises (RankingsUnavailable, #283): the refresh holds
+        # the label rather than publish unranked. A poll not published yet
+        # (None) leaves the rows unranked — a CFP tie is the season's biggest
+        # game with or without the poll — the NCAAW no-polls-yet precedent.
+        def _ranks() -> Dict[str, int]:
+            ranks = self._fetch_rankings(season_year)
+            if ranks is None:
+                logger.info(
+                    "[ncaaf] playoff: no %s published for %d; the CFP rows go "
+                    "out unranked", self.poll_name, season_year,
+                )
+                return {}
+            return ranks
+        return attach_poll_ranks(rows, _ranks)
+
+    def _stage_for(self, game: Dict[str, Any]) -> Optional[str]:
+        """The tournament_stage for a postseason row, or None for a game that
+        is not a recognisable CFP round.
+
+        `playoff.round` (CFBD's PlayoffRound enum) is primary; the `notes`
+        text is the fallback for rows where the enum is not populated — the
+        verified CFP first-round row carried the round in its notes when this
+        source was written, and whether CFBD populates the enum on every row
+        is not something a test can pin. Both readers agree on the same four
+        rounds, so a row either source recognises scores the same stage."""
+        playoff = game.get("playoff")
+        if isinstance(playoff, dict):
+            stage = _CFP_ROUND_STAGES.get(str(playoff.get("round") or "").lower())
+            if stage is not None:
+                return stage
+        notes = str(game.get("notes") or "")
+        if _CFP_NOTES_MARKER.search(notes):
+            lowered = notes.lower()
+            for needle, stage in _CFP_NOTES_STAGES:
+                if needle in lowered:
+                    return stage
+        return None
+
+    def _fetch_postseason(self, year: int) -> List[Dict[str, Any]]:
+        """CFBD's whole-postseason /games answer, cached per source instance.
+
+        ONE question for the whole bracket (#337): ?seasonType=postseason
+        answers every CFP game of the season in one call — the first round in
+        December of the START year through the championship in January — so a
+        long lookahead costs no extra calls against the monthly pool. DO NOT
+        go back to one request per round or per week.
+
+        The failure contract is NcaafSource._fetch_raw_season's: a failed
+        read RAISES (an outage the refresh holds the label for, #240), never
+        caches and never returns [] (#289: [] would read as "no games" and
+        zero the season's stakes with nothing in the summary)."""
+        if self._postseason_cache is not None:
+            return self._postseason_cache
+        try:
+            answer = get_answer(
+                CFBD_BASE, "/games", {"year": year, "seasonType": "postseason"},
+                self.api_key, timeout=60, log_tag="ncaaf", check=require_rows,
+            )
+        except CollegeQuotaUnavailable:
+            raise
+        except Exception as e:
+            logger.error("[ncaaf] postseason /games failed: %s", e)
+            raise SeasonUnavailable(f"/games postseason failed: {e}") from e
+        self._postseason_cache = answer.body
+        return self._postseason_cache
+
+    def _fetch_rankings(self, year: int) -> Optional[Dict[str, int]]:
+        """{team: rank} for the latest snapshot, or None if no poll is
+        published yet. The SAME question NcaafSource reads (same base, path
+        and parameters), so the on-disk cache answers it for free when the
+        regular source has already asked (#337). RAISES `RankingsUnavailable`
+        when the request failed or answered unreadably (#283)."""
+        try:
+            data = get_json(
+                CFBD_BASE, "/rankings", {"year": year}, self.api_key, timeout=15,
+                log_tag="ncaaf", stale_for=POLL_STANDS_IN,
+                check=lambda body: _ap_poll_ranks(body, self.poll_name),
+            )
+        except CollegeQuotaUnavailable:
+            raise
+        except Exception as e:
+            logger.error(
+                "[ncaaf] playoff /rankings request failed (%s); the CFP rows' "
+                "previous games are held this refresh", e,
+            )
+            raise RankingsUnavailable(f"/rankings failed: {e}") from e
+        return _ap_poll_ranks(data, self.poll_name, year=year)

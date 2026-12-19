@@ -1140,12 +1140,13 @@ def test_every_built_source_reports_the_days_a_listless_answer_lost(plugin, monk
         failure=lambda url: _Resp({"message": "rate limited", "errorCode": 429}))
     # The instrument reached EVERY built source's dated path (Codex, #292
     # follow-up: naming a handful let a source that stopped asking pass).
-    # The two exceptions ask for a whole season in one undated request, so a
-    # failure empties their label, which #240 already holds.
+    # The three exceptions ask for a whole season in one undated request
+    # (the CFP postseason feed included), so a failure empties their label,
+    # which #240 already holds.
     from tests.test_mapped_prefixes import _all_on_settings
     reached = set(failed)
     built = {type(src).__name__ for src in plugin._build_sources(_all_on_settings())}
-    assert built - reached == {"MlbPlayoffSource", "NcaafSource"}
+    assert built - reached == {"MlbPlayoffSource", "NcaafSource", "NcaafPlayoffSource"}
     assert unreported == {}
     assert overreported == {}
 
