@@ -77,7 +77,7 @@ Jellyfin may need a re-tune when the game goes live, the same as any Dispatcharr
 CollegeFootballData and CollegeBasketballData share a free-tier pool of 1,000
 calls per month through one key. The plugin caches game/line answers and weekly
 polls for 24 hours. A 31-day replay with refreshes every two hours
-uses 281 calls; a persistent ceiling also limits both APIs together to 750
+uses about 312 calls; a persistent ceiling also limits both APIs together to 750
 attempts per UTC month, including timeouts and failed answers. The remaining
 250 calls provide margin for other use of the key. On quota exhaustion, requests
 wait until the first of next month: a recent cached poll or previous games stand
@@ -162,7 +162,7 @@ templates before applying them.
 
 | Sport | Source | Free tier? |
 |---|---|---|
-| NCAA Football (D1 FBS; FCS optional) | [CollegeFootballData.com](https://collegefootballdata.com/) | Yes (free tier: 1,000 calls a month, shared with NCAAM) |
+| NCAA Football (D1 FBS; FCS optional; plus the College Football Playoff) | [CollegeFootballData.com](https://collegefootballdata.com/) | Yes (free tier: 1,000 calls a month, shared with NCAAM) |
 | NCAA Men's Basketball | [CollegeBasketballData.com](https://collegebasketballdata.com/) (same key as CFBD) | Yes |
 | EPL / EFL Championship / UCL / Bundesliga / La Liga / Serie A / Ligue 1 / Eredivisie / Primeira Liga / Brazilian Série A / FIFA World Cup / UEFA EURO | [Football-Data.org](https://www.football-data.org/) | Yes (10 req/min, and those 12 competitions ARE the free tier — every domestic cup is paid-only) |
 | NHL (regular + Stanley Cup Playoffs) | [api-web.nhle.com](https://api-web.nhle.com/) (official, undocumented) | Yes (no key required) |
