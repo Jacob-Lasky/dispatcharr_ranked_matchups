@@ -36,9 +36,9 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from ._college_data import CollegeQuotaUnavailable, POLL_STANDS_IN, get_answer, get_json, line_objects, require_rows
-from .base import GameRow, RankingsUnavailable, SeasonUnavailable, attach_poll_ranks, warn_quota
+from .base import (GameRow, RankingsUnavailable, SeasonUnavailable, SportSource,
+                   attach_poll_ranks, warn_quota)
 from .points_based import PointsBasedSportSource
-from .base import SportSource
 from .._util import parse_iso_utc
 
 logger = logging.getLogger("plugins.dispatcharr_ranked_matchups.ncaaf")
@@ -64,6 +64,16 @@ DIVISION_SETS: Dict[str, frozenset] = {
     "fbs_fcs": frozenset({"fbs", "fcs"}),
 }
 DEFAULT_DIVISIONS = "fbs"
+
+
+def _cfbd_season_year() -> int:
+    """CFBD identifies a season by its START year: NCAAF runs Aug-Jan, so
+    before August the plugin is in the tail end of the prior year's season,
+    and the January championship still belongs to the year the season
+    started. ONE definition for both CFBD sources' `_current_season_year`,
+    which stay per-class because they are each source's patch point."""
+    now = datetime.now(timezone.utc)
+    return now.year if now.month >= 8 else now.year - 1
 
 
 def _ap_poll_ranks(data: Any, poll_name: str, year: Optional[int] = None) -> Optional[Dict[str, int]]:
@@ -277,8 +287,7 @@ class NcaafSource(PointsBasedSportSource):
     def _current_season_year() -> int:
         # NCAAF season runs Aug-Jan; CFBD's ?year= is the START year.
         # Before Aug we're in the tail end of the prior year's season.
-        now = datetime.now(timezone.utc)
-        return now.year if now.month >= 8 else now.year - 1
+        return _cfbd_season_year()
 
     def _season(self) -> int:
         """`_current_season_year()`, read ONCE per source (one refresh). The
@@ -681,8 +690,7 @@ class NcaafPlayoffSource(SportSource):
         # The same CFBD START-year rule NcaafSource uses: the postseason
         # belongs to the season it follows, so the January championship is
         # still ?year=<the year the season started>.
-        now = datetime.now(timezone.utc)
-        return now.year if now.month >= 8 else now.year - 1
+        return _cfbd_season_year()
 
     def _season(self) -> int:
         """`_current_season_year()`, read ONCE per source, for the same
